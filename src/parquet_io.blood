@@ -1,0 +1,375 @@
+/// Parquet loading: maps flat Parquet leaf columns onto `bts` column types and decodes only the
+/// requested columns into pre-sized typed vectors.
+///
+/// Type mapping (anything else fails with a descriptive `BtsError.Unsupported`):
+/// - `INT32` (plain/INT_8/16/32 or signed INTEGER) -> `Int64`; unsigned (UINT_8/16/32) -> `Int64`
+///   via `u32`; `DATE` -> `Timestamp[s]` (days * 86400).
+/// - `INT64` (plain/INT_64/signed INTEGER) -> `Int64`; `TIMESTAMP(ms|us|ns)`,
+///   `TIMESTAMP_MILLIS`, `TIMESTAMP_MICROS` -> `Timestamp` with that unit.
+/// - `FLOAT`, `DOUBLE` -> `Float64`.
+/// - `BYTE_ARRAY` (plain, STRING/UTF8, ENUM, JSON) -> `Utf8`.
+/// - Rejected: `BOOLEAN`, `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL`, `TIME`, `UINT64`, `BSON`,
+///   nested and `REPEATED` columns.
+namespace bts
+
+/// How to read a Parquet file.
+pub struct ParquetOptions {
+    /// Columns to load, in output order (empty = every column in file order).
+    pub columns: Vec<str> = []
+    /// Load at most this many rows (whole row groups are skipped once enough rows are read).
+    pub max_rows: Option<u64> = .None
+}
+
+/// Default options: every column, every row.
+pub fn ParquetOptions.default() -> ParquetOptions {
+    ParquetOptions {}
+}
+
+/// How one Parquet leaf column maps onto `bts`.
+@derive(Copy, Eq, Show)
+priv struct Plan {
+    priv ty: ColType,
+    priv target: bts.pq.Target,
+}
+
+priv fn unsupported(leaf: bts.pq.LeafColumn, what: str) -> BtsError {
+    BtsError.Unsupported { msg: "column '${leaf.name}': $what (select other columns with --cols)" }
+}
+
+priv fn time_unit_of(u: bts.pq.TimeUnitKind) -> Option<TimeUnit> {
+    match u {
+        .Millis => .Some(.Ms),
+        .Micros => .Some(.Us),
+        .Nanos => .Some(.Ns),
+        .Unknown => .None,
+    }
+}
+
+/// Decide how to decode `leaf`, or explain why it cannot be.
+priv fn plan_for(leaf: bts.pq.LeafColumn) -> Plan fails { BtsError } {
+    let lg: bts.pq.LogicalKind = leaf.logical
+    let ct: i32 = leaf.converted_type ?? -1
+    if lg == .Decimal || ct == 5 {
+        fail unsupported(leaf, "DECIMAL values are not supported")
+    }
+    if lg == .Time || ct == 7 || ct == 8 {
+        fail unsupported(leaf, "TIME values are not supported")
+    }
+    if ct == 21 {
+        fail unsupported(leaf, "INTERVAL values are not supported")
+    }
+    match leaf.phys_type {
+        .Int32 => {
+            if lg == .Date || ct == 6 {
+                return Plan { ty: .Timestamp { unit: .S }, target: .I64 { unsigned32: false, scale: 86400 } }
+            }
+            let unsigned: bool = (lg is .Integer { signed, .. } && !signed) || (ct >= 11 && ct <= 13)
+            Plan { ty: .Int64, target: .I64 { unsigned32: unsigned, scale: 1 } }
+        },
+        .Int64 => {
+            if lg is .Timestamp { unit, .. } {
+                let tu: TimeUnit = match time_unit_of(unit) {
+                    .Some(u) => u,
+                    .None => fail unsupported(leaf, "TIMESTAMP with an unknown unit"),
+                }
+                return Plan { ty: .Timestamp { unit: tu }, target: .I64 { unsigned32: false, scale: 1 } }
+            }
+            if ct == 9 {
+                return Plan { ty: .Timestamp { unit: .Ms }, target: .I64 { unsigned32: false, scale: 1 } }
+            }
+            if ct == 10 {
+                return Plan { ty: .Timestamp { unit: .Us }, target: .I64 { unsigned32: false, scale: 1 } }
+            }
+            if (lg is .Integer { signed, .. } && !signed) || ct == 14 {
+                fail unsupported(leaf, "UINT64 values may not fit in Int64")
+            }
+            Plan { ty: .Int64, target: .I64 { unsigned32: false, scale: 1 } }
+        },
+        .Float | .Double => Plan { ty: .Float64, target: .F64 },
+        .ByteArray => {
+            let ok: bool = lg is .None | .String | .Enum | .Json
+            if !ok {
+                fail unsupported(leaf, "BYTE_ARRAY with logical type ${lg.label()} is not supported")
+            }
+            Plan { ty: .Utf8, target: .Str }
+        },
+        .Boolean => fail unsupported(leaf, "BOOLEAN columns are not supported yet"),
+        .Int96 => fail unsupported(leaf, "INT96 (legacy timestamp) is not supported; rewrite the file with INT64 timestamps"),
+        .FixedLenByteArray => fail unsupported(leaf, "FIXED_LEN_BYTE_ARRAY (${lg.label()}) is not supported"),
+    }
+}
+
+/// Short label for a Parquet logical annotation.
+pub fn bts.pq.LogicalKind.label(lg: bts.pq.LogicalKind) -> str {
+    match lg {
+        .None => "none",
+        .String => "STRING",
+        .Enum => "ENUM",
+        .Json => "JSON",
+        .Bson => "BSON",
+        .Uuid => "UUID",
+        .Decimal => "DECIMAL",
+        .Date => "DATE",
+        .Time => "TIME",
+        .Timestamp { unit, utc } => {
+            let u: str = match unit {
+                .Millis => "ms",
+                .Micros => "us",
+                .Nanos => "ns",
+                .Unknown => "?",
+            }
+            if utc { "TIMESTAMP($u, UTC)" } else { "TIMESTAMP($u)" }
+        },
+        .Integer { bits, signed } => if signed { "INT($bits)" } else { "UINT($bits)" },
+        .Float16 => "FLOAT16",
+        .Null => "NULL",
+        .Nested => "NESTED",
+        .Other => "OTHER",
+    }
+}
+
+priv fn pq_error(path: str, e: bts.pq.Error) -> BtsError {
+    BtsError.Parquet { path: path.clone(), msg: e.message() }
+}
+
+/// Read a Parquet file from disk.
+pub fn read_parquet(path: str, opts: ParquetOptions) -> Table needs { std.sys.Fs } fails { BtsError } {
+    let buf = std.sys.Fs.read_regular_bounded(path, MAX_INPUT_BYTES) catch {
+        std.sys.IoError { kind, path: p } => fail io_error(path, std.sys.IoError { kind: kind, path: p }),
+    }
+    decode_parquet(buf.view_of(), path, opts)?
+}
+
+/// Decode an in-memory Parquet file (`path` only labels error messages).
+pub fn decode_parquet(file: [u8], path: str, opts: ParquetOptions) -> Table fails { BtsError } {
+    let meta = bts.pq.read_metadata(file) catch {
+        e => fail pq_error(path, e),
+    }
+    let nleaves: u64 = meta.leaves.len()
+    // Resolve the selection.
+    let sel: Vec<u64> = Vec.new()
+    if opts.columns.is_empty() {
+        for i in 0..nleaves {
+            sel.push(i)
+        }
+    } else {
+        for want in opts.columns {
+            let at: u64 = for i in 0..nleaves {
+                if meta.leaves[i].name == want {
+                    break i
+                }
+            } else {
+                let names: Vec<str> = [l.name.clone() for l in meta.leaves]
+                fail BtsError.ColumnNotFound { name: want.clone(), available: std.text.join(names, ", ") }
+            }
+            if sel.contains(at) {
+                fail BtsError.Usage { msg: "column '$want' selected twice" }
+            }
+            sel.push(at)
+        }
+    }
+    // Plan every selected column before decoding anything (fail fast on unsupported types).
+    let plans: Vec<Plan> = Vec.with_capacity(sel.len())
+    for ci in sel {
+        plans.push(plan_for(meta.leaves[ci])?)
+    }
+    // Row groups to read and the exact output row count.
+    let total: u64 = if meta.num_rows < 0 { 0 } else { meta.num_rows.to_u64() }
+    let limit: u64 = opts.max_rows ?? std.u64.MAX
+    let want_rows: u64 = if total < limit { total } else { limit }
+    let n_rgs: u64 = 0
+    let covered: u64 = 0
+    while n_rgs < meta.row_groups.len() && covered < want_rows {
+        let r: i64 = meta.row_groups[n_rgs].num_rows
+        if r < 0 {
+            fail pq_error(path, .InvalidThrift)
+        }
+        covered += r.to_u64()
+        n_rgs += 1
+    }
+    if opts.max_rows.is_none() && covered != total {
+        fail BtsError.Parquet { path: path.clone(), msg: "row groups hold $covered rows but the footer says $total" }
+    }
+    let sc = bts.pq.Scratch.new()
+    let t = Table.new()
+    for k in 0..sel.len() {
+        let ci: u64 = sel[k]
+        let plan: Plan = plans[k]
+        let str_hint: u64 = if plan.target == .Str { string_bytes_hint(meta, ci, n_rgs) } else { 0 }
+        let sink = bts.pq.ColumnSink.new(plan.target, covered, str_hint)
+        for rg in 0..n_rgs {
+            bts.pq.materialize_chunk(file, meta, rg, ci, plan.target, mut sink, mut sc) catch {
+                e => fail BtsError.Parquet {
+                    path: path.clone(),
+                    msg: "column '${meta.leaves[ci].name}', row group $rg: ${e.message()}",
+                },
+            }
+        }
+        let col: Column = finish_sink(move sink, meta.leaves[ci].name, plan.ty)
+        if col.len() != covered {
+            fail BtsError.Parquet { path: path.clone(), msg: "column '${col.name}' decoded ${col.len()} rows, expected $covered" }
+        }
+        t.columns.push(move col)
+    }
+    if covered > want_rows {
+        return t.head(want_rows)
+    }
+    t
+}
+
+/// Sum of the uncompressed sizes of a column's chunks (a capacity hint for string bytes).
+priv fn string_bytes_hint(meta: bts.pq.FileMetaData, ci: u64, n_rgs: u64) -> u64 {
+    let total: u64 = 0
+    for rg in 0..n_rgs {
+        if meta.row_groups[rg].columns[ci].meta_data is .Some(m) && m.total_uncompressed_size > 0 {
+            total += m.total_uncompressed_size.to_u64()
+        }
+    }
+    // Never pre-reserve absurd amounts from untrusted metadata.
+    if total > 1u64 << 32 { 1u64 << 32 } else { total }
+}
+
+priv fn finish_sink(move sink: bts.pq.ColumnSink, name: str, ty: ColType) -> Column {
+    let bts.pq.ColumnSink { ints, floats, strs, valid } = move sink
+    let data: ColumnData = match ty {
+        .Int64 => .Int64 { v: move ints },
+        .Float64 => .Float64 { v: move floats },
+        .Timestamp { unit } => .Timestamp { v: move ints, unit: unit },
+        .Utf8 => .Utf8 { s: move strs },
+    }
+    Column { name: name.clone(), data: move data, validity: valid.finish() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Metadata summary (`bts info`)
+// ---------------------------------------------------------------------------------------------
+
+/// One column of [[ParquetInfo]].
+@derive(Eq, Show)
+pub struct ParquetColumnInfo {
+    pub name: str,
+    pub physical: str,
+    pub logical: str,
+    /// `bts` type the column loads as, or `.None` when unsupported (see `why_unsupported`).
+    pub bts_type: Option<ColType>,
+    pub why_unsupported: str,
+    pub optional: bool,
+    /// Null count summed from row-group statistics (`.None` if any row group lacks it).
+    pub nulls: Option<u64>,
+    /// Distinct codecs and data encodings used across row groups.
+    pub codecs: str,
+    pub encodings: str,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+}
+
+/// Footer-level summary of a Parquet file (no data pages are read).
+@derive(Eq, Show)
+pub struct ParquetInfo {
+    pub num_rows: u64,
+    pub row_groups: u64,
+    pub version: i32,
+    pub created_by: str,
+    pub columns: Vec<ParquetColumnInfo>,
+}
+
+priv fn push_unique(mut list: Vec<str>, s: str) {
+    if !list.contains(s) {
+        list.push(s.clone())
+    }
+}
+
+/// Summarize the metadata of an in-memory Parquet file.
+pub fn parquet_info(file: [u8], path: str) -> ParquetInfo fails { BtsError } {
+    let meta = bts.pq.read_metadata(file) catch {
+        e => fail pq_error(path, e),
+    }
+    let cols: Vec<ParquetColumnInfo> = Vec.new()
+    for ci in 0..meta.leaves.len() {
+        let leaf = meta.leaves[ci]
+        let (bts_type, why): (Option<ColType>, str) = try {
+            let p = plan_for(leaf)?
+            (.Some(p.ty), "")
+        } catch {
+            e => (.None, e.message()),
+        }
+        let codecs: Vec<str> = Vec.new()
+        let encs: Vec<str> = Vec.new()
+        let nulls: u64 = 0
+        let nulls_known: bool = true
+        let comp: u64 = 0
+        let uncomp: u64 = 0
+        for rg in meta.row_groups {
+            if rg.columns[ci].meta_data is .Some(m) {
+                push_unique(mut codecs, bts.pq.codec_name(m.codec))
+                for e in m.encodings {
+                    if e != .Rle && e != .BitPacked {
+                        push_unique(mut encs, bts.pq.encoding_name(e))
+                    }
+                }
+                if m.total_compressed_size > 0 {
+                    comp += m.total_compressed_size.to_u64()
+                }
+                if m.total_uncompressed_size > 0 {
+                    uncomp += m.total_uncompressed_size.to_u64()
+                }
+                let got: bool = if m.statistics is .Some(st) && st.null_count is .Some(nc) && nc >= 0 {
+                    nulls += nc.to_u64()
+                    true
+                } else {
+                    false
+                }
+                if !got {
+                    nulls_known = false
+                }
+            } else {
+                nulls_known = false
+            }
+        }
+        let logical: str = if leaf.logical == .None {
+            match leaf.converted_type {
+                .Some(c) => converted_label(c),
+                .None => "-",
+            }
+        } else {
+            leaf.logical.label()
+        }
+        cols.push(ParquetColumnInfo {
+            name: leaf.name.clone(),
+            physical: bts.pq.physical_label(leaf.phys_type),
+            logical: logical,
+            bts_type: bts_type,
+            why_unsupported: why,
+            optional: leaf.repetition == .Optional,
+            nulls: if nulls_known { .Some(nulls) } else { .None },
+            codecs: std.text.join(codecs, ","),
+            encodings: std.text.join(encs, ","),
+            compressed_bytes: comp,
+            uncompressed_bytes: uncomp,
+        })
+    }
+    ParquetInfo {
+        num_rows: if meta.num_rows < 0 { 0 } else { meta.num_rows.to_u64() },
+        row_groups: meta.row_groups.len(),
+        version: meta.version,
+        created_by: meta.created_by ?? "",
+        columns: move cols,
+    }
+}
+
+priv fn converted_label(c: i32) -> str {
+    if c == 0 { "UTF8" }
+    else if c == 4 { "ENUM" }
+    else if c == 5 { "DECIMAL" }
+    else if c == 6 { "DATE" }
+    else if c == 7 { "TIME_MILLIS" }
+    else if c == 8 { "TIME_MICROS" }
+    else if c == 9 { "TIMESTAMP_MILLIS" }
+    else if c == 10 { "TIMESTAMP_MICROS" }
+    else if c >= 11 && c <= 14 { "UINT" }
+    else if c >= 15 && c <= 18 { "INT" }
+    else if c == 19 { "JSON" }
+    else if c == 20 { "BSON" }
+    else if c == 21 { "INTERVAL" }
+    else { "converted($c)" }
+}

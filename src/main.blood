@@ -1,0 +1,339 @@
+/// `bts` command-line entry point: `bts info FILE` and `bts head FILE [...]` over CSV and Parquet.
+namespace bts
+
+pub const VERSION: str = "0.1.0"
+
+priv const USAGE: str = """
+bts 0.1.0 - Blood time-series analytics
+
+usage:
+  bts info FILE [CSV options]
+  bts head FILE [-n N] [--cols c1,c2] [--format table|csv] [-o OUT.csv] [CSV options]
+
+FILE is Parquet (detected by its PAR1 magic) or CSV/TSV (anything else; .tsv defaults to tabs).
+
+head options:
+  -n N               rows to show (default 10)
+  --cols c1,c2       load only these columns, in this order
+  --format FMT       table (default) or csv
+  -o PATH            write CSV to PATH instead of stdout (implies --format csv)
+
+CSV options:
+  --delim C          field delimiter: a single character, or 'tab'
+  --no-header        the first line is data; columns are named column_1, column_2, ...
+  --ts c1,c2         parse these columns as timestamps (ISO-8601 text or integers)
+  --ts-unit U        timestamp unit: ns, us (default), ms, s
+
+exit status: 0 ok, 1 error, 2 usage error
+"""
+
+/// Parsed command line.
+priv struct Cli {
+    priv cmd: str,
+    priv file: str,
+    priv n: u64,
+    priv cols: Vec<str>,
+    priv format: str,
+    priv out: Option<str>,
+    priv delim: Option<u8>,
+    priv no_header: bool,
+    priv ts_cols: Vec<str>,
+    priv ts_unit: TimeUnit,
+}
+
+priv fn split_list(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in s.split(",") {
+        let p: str = part.trim()
+        if !p.is_empty() {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn parse_cli(args: [str]) -> Cli fails { BtsError } {
+    if args.len() == 0 {
+        fail BtsError.Usage { msg: "missing command (try 'bts --help')" }
+    }
+    let cmd: str = args[0].clone()
+    if cmd != "info" && cmd != "head" {
+        fail BtsError.Usage { msg: "unknown command '$cmd' (expected info or head)" }
+    }
+    let cli = Cli {
+        cmd: cmd,
+        file: "",
+        n: 10,
+        cols: Vec.new(),
+        format: "table",
+        out: .None,
+        delim: .None,
+        no_header: false,
+        ts_cols: Vec.new(),
+        ts_unit: .Us,
+    }
+    let have_file: bool = false
+    let have_format: bool = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a: str = args[i].clone()
+        let takes_value: bool = a == "-n" || a == "--cols" || a == "--format" || a == "-o"
+            || a == "--delim" || a == "--ts" || a == "--ts-unit"
+        if takes_value {
+            if i + 1 >= args.len() {
+                fail BtsError.Usage { msg: "option $a needs a value" }
+            }
+            let v: str = args[i + 1].clone()
+            let head_only: bool = a == "-n" || a == "--cols" || a == "--format" || a == "-o"
+            if head_only && cli.cmd != "head" {
+                fail BtsError.Usage { msg: "option $a only applies to 'bts head'" }
+            }
+            if a == "-n" {
+                cli.n = std.num.parse_u64(v) catch {
+                    _ => fail BtsError.Usage { msg: "-n expects a non-negative integer, got '$v'" },
+                }
+            } else if a == "--cols" {
+                cli.cols = split_list(v)
+                if cli.cols.is_empty() {
+                    fail BtsError.Usage { msg: "--cols needs at least one column name" }
+                }
+            } else if a == "--format" {
+                if v != "table" && v != "csv" {
+                    fail BtsError.Usage { msg: "--format expects 'table' or 'csv', got '$v'" }
+                }
+                cli.format = v
+                have_format = true
+            } else if a == "-o" {
+                cli.out = .Some(v)
+            } else if a == "--delim" {
+                let d: u8 = if v == "tab" || v == "\\t" || v == "\t" {
+                    9u8
+                } else if v.len() == 1 {
+                    v.byte(0)
+                } else {
+                    fail BtsError.Usage { msg: "--delim expects one character or 'tab', got '$v'" }
+                }
+                cli.delim = .Some(d)
+            } else if a == "--ts" {
+                cli.ts_cols = split_list(v)
+            } else {
+                cli.ts_unit = parse_time_unit(v) ?? {
+                    fail BtsError.Usage { msg: "--ts-unit expects ns, us, ms or s, got '$v'" }
+                }
+            }
+            i += 2
+        } else if a == "--no-header" {
+            cli.no_header = true
+            i += 1
+        } else if a.starts_with("-") && a != "-" {
+            fail BtsError.Usage { msg: "unknown option '$a'" }
+        } else {
+            if have_file {
+                fail BtsError.Usage { msg: "unexpected extra argument '$a'" }
+            }
+            cli.file = a
+            have_file = true
+            i += 1
+        }
+    }
+    if !have_file {
+        fail BtsError.Usage { msg: "missing FILE (try 'bts --help')" }
+    }
+    if cli.out.is_some() {
+        if have_format && cli.format != "csv" {
+            fail BtsError.Usage { msg: "-o writes CSV; it cannot be combined with --format table" }
+        }
+        cli.format = "csv"
+    }
+    cli
+}
+
+priv fn read_input(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { BtsError } {
+    std.sys.Fs.read_regular_bounded(path, MAX_INPUT_BYTES) catch {
+        std.sys.IoError { kind, path: p } => fail io_error(path, std.sys.IoError { kind: kind, path: p }),
+    }
+}
+
+priv fn csv_options(cli: Cli, cols: [str], max_rows: Option<u64>) -> CsvOptions {
+    let default_delim: u8 = if cli.file.ends_with(".tsv") || cli.file.ends_with(".TSV") { 9u8 } else { 44u8 }
+    CsvOptions {
+        delimiter: cli.delim ?? default_delim,
+        has_header: !cli.no_header,
+        columns: cols.to_vec(),
+        timestamp_cols: cli.ts_cols.clone(),
+        ts_unit: cli.ts_unit,
+        max_rows: max_rows,
+    }
+}
+
+/// Load `cli.file` (CSV or Parquet) with the given column selection and row cap.
+priv fn load_table(cli: Cli, data: [u8], cols: [str], max_rows: Option<u64>) -> Table fails { BtsError } {
+    if bts.pq.looks_like_parquet(data) {
+        if !cli.ts_cols.is_empty() || cli.no_header || cli.delim.is_some() {
+            fail BtsError.Usage { msg: "CSV options (--delim, --no-header, --ts, --ts-unit) do not apply to Parquet files" }
+        }
+        decode_parquet(data, cli.file, ParquetOptions { columns: cols.to_vec(), max_rows: max_rows })?
+    } else {
+        parse_csv(data, csv_options(cli, cols, max_rows))?
+    }
+}
+
+priv fn emit(out: [u8]) needs { std.sys.Stdio } fails { BtsError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(out) catch {
+        std.sys.IoError { .. } => fail BtsError.Io { path: "<stdout>", msg: "write failed" },
+    }
+}
+
+priv fn push_kv(mut out: std.bytes.Bytes, k: str, v: str) {
+    out.push_str(k)
+    out.push_str(": ")
+    out.push_str(v)
+    out.push_byte(10u8)
+}
+
+priv fn cmd_info(cli: Cli) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+    let buf = read_input(cli.file)?
+    let data: [u8] = buf.view_of()
+    let out = std.bytes.Bytes.new()
+    push_kv(mut out, "file", cli.file)
+    if bts.pq.looks_like_parquet(data) {
+        let info = parquet_info(data, cli.file)?
+        push_kv(mut out, "format", "parquet")
+        push_kv(mut out, "rows", "${info.num_rows}")
+        push_kv(mut out, "columns", "${info.columns.len()}")
+        push_kv(mut out, "row_groups", "${info.row_groups}")
+        if !info.created_by.is_empty() {
+            push_kv(mut out, "created_by", info.created_by)
+        }
+        out.push_byte(10u8)
+        let names = StringCol.new()
+        let types = StringCol.new()
+        let phys = StringCol.new()
+        let logical = StringCol.new()
+        let nulls = StringCol.new()
+        let codecs = StringCol.new()
+        let encs = StringCol.new()
+        let null_valid: Vec<bool> = Vec.new()
+        let notes: Vec<str> = Vec.new()
+        for c in info.columns {
+            names.push(c.name)
+            match c.bts_type {
+                .Some(t) => types.push(t.label()),
+                .None => {
+                    types.push("unsupported")
+                    notes.push(c.why_unsupported.clone())
+                },
+            }
+            phys.push(if c.optional { "${c.physical} optional" } else { "${c.physical} required" })
+            logical.push(c.logical)
+            match c.nulls {
+                .Some(nc) => {
+                    nulls.push("$nc")
+                    null_valid.push(true)
+                },
+                .None => {
+                    nulls.push_empty()
+                    null_valid.push(false)
+                },
+            }
+            codecs.push(c.codecs)
+            encs.push(c.encodings)
+        }
+        let t = Table.from_columns([
+            Column.from_strings("column", move names),
+            Column.from_strings("type", move types),
+            Column.from_strings("nulls", move nulls).with_validity(NullBitmap.from_flags(null_valid))?,
+            Column.from_strings("physical", move phys),
+            Column.from_strings("logical", move logical),
+            Column.from_strings("compression", move codecs),
+            Column.from_strings("encodings", move encs),
+        ])?
+        render_table(t, 0, t.num_rows(), PrintOptions { show_types: false, show_footer: false, max_cell_chars: 60 }, mut out)
+        for note in notes {
+            out.push_str("note: ")
+            out.push_str(note)
+            out.push_byte(10u8)
+        }
+    } else {
+        let t = parse_csv(data, csv_options(cli, [], .None))?
+        push_kv(mut out, "format", "csv")
+        push_kv(mut out, "rows", "${t.num_rows()}")
+        push_kv(mut out, "columns", "${t.num_cols()}")
+        out.push_byte(10u8)
+        let names = StringCol.new()
+        let types = StringCol.new()
+        let nulls = StringCol.new()
+        let sorted = StringCol.new()
+        for c in t.columns {
+            names.push(c.name)
+            types.push(c.col_type().label())
+            nulls.push("${c.null_count()}")
+            let s: str = match c.col_type() {
+                .Int64 | .Timestamp { .. } => if c.is_sorted() { "yes" } else { "no" },
+                .Float64 | .Utf8 => "-",
+            }
+            sorted.push(s)
+        }
+        let summary = Table.from_columns([
+            Column.from_strings("column", move names),
+            Column.from_strings("type", move types),
+            Column.from_strings("nulls", move nulls),
+            Column.from_strings("sorted", move sorted),
+        ])?
+        render_table(summary, 0, summary.num_rows(), PrintOptions { show_types: false, show_footer: false, max_cell_chars: 60 }, mut out)
+    }
+    emit(out.view_of())?
+}
+
+priv fn cmd_head(cli: Cli) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+    let buf = read_input(cli.file)?
+    let t = load_table(cli, buf.view_of(), cli.cols, .Some(cli.n))?
+    let out = std.bytes.Bytes.new()
+    if cli.format == "csv" {
+        write_csv(t, CsvWriteOptions.default(), mut out)
+    } else {
+        render_table(t, 0, cli.n, PrintOptions.default(), mut out)
+    }
+    match cli.out {
+        .Some(path) => {
+            std.sys.Fs.write(path, out.into_vec()) catch {
+                std.sys.IoError { kind, path: p } => fail io_error(path, std.sys.IoError { kind: kind, path: p }),
+            }
+        },
+        .None => emit(out.view_of())?,
+    }
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+        return try { std.sys.Stdio.write_out(USAGE)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+    }
+    if args.len() > 0 && (args[0] == "-V" || args[0] == "--version") {
+        return try { std.sys.Stdio.write_out("bts $VERSION\n")?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+    }
+    let result: u8 = try {
+        let cli = parse_cli(args)?
+        if cli.cmd == "info" {
+            cmd_info(cli)?
+        } else {
+            cmd_head(cli)?
+        }
+        0u8
+    } catch {
+        BtsError.Usage { msg } => {
+            std.sys.Stdio.eprintln("bts: $msg")
+            2u8
+        },
+        e => {
+            std.sys.Stdio.eprintln("bts: error: ${e.message()}")
+            1u8
+        },
+    }
+    result
+}
+
+/// Process entry point.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    run(args)
+}

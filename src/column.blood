@@ -1,0 +1,418 @@
+/// Columnar data model: `TimeUnit`, `ColType`, `NullBitmap` (+ `ValidityBuilder`), `StringCol`,
+/// `ColumnData`, and `Column`.
+///
+/// Layout rules every kernel can rely on:
+/// - A column of `n` rows stores exactly `n` slots in its typed vector; null slots hold `0`,
+///   `0.0`, or the empty string so indexing never needs the bitmap.
+/// - `Column.validity` is `.None` when the column has no nulls (the zero-overhead fast path).
+/// - `StringCol` keeps all bytes in one flat buffer with `n + 1` offsets: no per-row allocation.
+namespace bts
+
+/// Resolution of a timestamp's `i64` count since the Unix epoch (UTC).
+@derive(Copy, Eq, Show)
+pub enum TimeUnit {
+    Ns,
+    Us,
+    Ms,
+    S,
+}
+
+/// Short lowercase label: `ns`, `us`, `ms`, `s`.
+pub fn TimeUnit.label(u: TimeUnit) -> str {
+    match u {
+        .Ns => "ns",
+        .Us => "us",
+        .Ms => "ms",
+        .S => "s",
+    }
+}
+
+/// Number of ticks of `u` in one second.
+pub fn TimeUnit.per_second(u: TimeUnit) -> i64 {
+    match u {
+        .Ns => 1_000_000_000,
+        .Us => 1_000_000,
+        .Ms => 1_000,
+        .S => 1,
+    }
+}
+
+/// Number of fractional-second digits a value of unit `u` carries (9, 6, 3, 0).
+pub fn TimeUnit.frac_digits(u: TimeUnit) -> u64 {
+    match u {
+        .Ns => 9,
+        .Us => 6,
+        .Ms => 3,
+        .S => 0,
+    }
+}
+
+/// Parse `ns`, `us`, `ms`, or `s`.
+pub fn parse_time_unit(s: str) -> Option<TimeUnit> {
+    if s == "ns" { .Some(.Ns) }
+    else if s == "us" { .Some(.Us) }
+    else if s == "ms" { .Some(.Ms) }
+    else if s == "s" { .Some(.S) }
+    else { .None }
+}
+
+/// Logical type of a column.
+@derive(Copy, Eq, Show)
+pub enum ColType {
+    Int64,
+    Float64,
+    Timestamp { unit: TimeUnit },
+    Utf8,
+}
+
+/// Display label: `i64`, `f64`, `timestamp[us]`, `str`.
+pub fn ColType.label(t: ColType) -> str {
+    match t {
+        .Int64 => "i64",
+        .Float64 => "f64",
+        .Timestamp { unit } => "timestamp[${unit.label()}]",
+        .Utf8 => "str",
+    }
+}
+
+/// Whether values of `t` are numbers (right-aligned in tables).
+pub fn ColType.is_numeric(t: ColType) -> bool {
+    match t {
+        .Int64 | .Float64 => true,
+        .Timestamp { .. } | .Utf8 => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Null bitmap
+// ---------------------------------------------------------------------------------------------
+
+/// Bit-packed validity: bit `i` (LSB-first within byte `i / 8`) is `1` when row `i` holds a value
+/// and `0` when it is null (the Arrow layout). Only built for columns with at least one null.
+@derive(Eq, Show)
+pub struct NullBitmap {
+    pub bits: Vec<u8>,
+    pub len: u64,
+    pub null_count: u64,
+}
+
+/// Whether row `i` holds a value.
+@inline(always)
+pub fn NullBitmap.is_valid(b: NullBitmap, i: u64) -> bool {
+    ((b.bits[i >> 3] >> (i & 7).to_u8()) & 1u8) != 0u8
+}
+
+/// Whether row `i` is null.
+@inline(always)
+pub fn NullBitmap.is_null(b: NullBitmap, i: u64) -> bool {
+    !b.is_valid(i)
+}
+
+/// Build a bitmap from per-row validity flags; returns `.None` when every flag is `true`.
+pub fn NullBitmap.from_flags(valid: [bool]) -> Option<NullBitmap> {
+    let vb = ValidityBuilder.new(valid.len())
+    for v in valid {
+        vb.push(v)
+    }
+    vb.finish()
+}
+
+/// Incremental validity builder that stays allocation-free until the first null arrives.
+pub struct ValidityBuilder {
+    priv bits: Vec<u8>,
+    priv len: u64,
+    priv nulls: u64,
+    priv cap_hint: u64,
+}
+
+/// A builder expecting about `capacity` rows (used to size the bitmap on the first null).
+pub fn ValidityBuilder.new(capacity: u64) -> ValidityBuilder {
+    ValidityBuilder { bits: Vec.new(), len: 0, nulls: 0, cap_hint: capacity }
+}
+
+/// Rows appended so far.
+pub fn ValidityBuilder.len(b: ValidityBuilder) -> u64 {
+    b.len
+}
+
+/// Nulls appended so far.
+pub fn ValidityBuilder.null_count(b: ValidityBuilder) -> u64 {
+    b.nulls
+}
+
+/// Materialize the bitmap with every row so far valid (called on the first null).
+@cold
+priv fn ValidityBuilder.materialize(mut b: ValidityBuilder) {
+    let want: u64 = if b.cap_hint > b.len { b.cap_hint } else { b.len + 64 }
+    let nbytes: u64 = (want + 7) / 8
+    b.bits = Vec.filled(nbytes, 0u8)
+    let full: u64 = b.len / 8
+    for i in 0..full {
+        b.bits[i] = 0xffu8
+    }
+    for i in (full * 8)..b.len {
+        b.bits[i >> 3] = b.bits[i >> 3] | (1u8 << (i & 7).to_u8())
+    }
+}
+
+/// Grow the materialized bitmap so bit `b.len + extra - 1` is addressable.
+@inline
+priv fn ValidityBuilder.ensure(mut b: ValidityBuilder, extra: u64) {
+    let need: u64 = (b.len + extra + 7) / 8
+    if need > b.bits.len() {
+        let grow: u64 = if need > b.bits.len() * 2 { need } else { b.bits.len() * 2 }
+        b.bits.resize_u8(grow, 0u8)
+    }
+}
+
+/// Append one row.
+@inline
+pub fn ValidityBuilder.push(mut b: ValidityBuilder, valid: bool) {
+    if valid {
+        b.push_valid_run(1)
+    } else {
+        b.push_null_run(1)
+    }
+}
+
+/// Append `n` valid rows.
+@inline
+pub fn ValidityBuilder.push_valid_run(mut b: ValidityBuilder, n: u64) {
+    if b.nulls > 0 {
+        b.ensure(n)
+        for i in b.len..(b.len + n) {
+            b.bits[i >> 3] = b.bits[i >> 3] | (1u8 << (i & 7).to_u8())
+        }
+    }
+    b.len += n
+}
+
+/// Append `n` null rows.
+pub fn ValidityBuilder.push_null_run(mut b: ValidityBuilder, n: u64) {
+    if n == 0 {
+        return
+    }
+    if b.nulls == 0 {
+        b.materialize()
+    }
+    b.ensure(n)
+    b.len += n
+    b.nulls += n
+}
+
+/// Finish: `.None` when no nulls were appended, else the exact-length bitmap.
+pub fn ValidityBuilder.finish(move b: ValidityBuilder) -> Option<NullBitmap> {
+    if b.nulls == 0 {
+        return .None
+    }
+    let ValidityBuilder { bits, len, nulls, .. } = move b
+    bits.truncate((len + 7) / 8)
+    .Some(NullBitmap { bits: move bits, len: len, null_count: nulls })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Strings
+// ---------------------------------------------------------------------------------------------
+
+/// Flat UTF-8 string storage: value `i` is `bytes[offsets[i]..offsets[i + 1]]`.
+@derive(Eq, Show)
+pub struct StringCol {
+    pub bytes: Vec<u8>,
+    pub offsets: Vec<u64>,
+}
+
+/// An empty string column.
+pub fn StringCol.new() -> StringCol {
+    StringCol.with_capacity(0, 0)
+}
+
+/// An empty string column with room for `rows` values totalling `bytes` bytes.
+pub fn StringCol.with_capacity(rows: u64, bytes: u64) -> StringCol {
+    let offsets: Vec<u64> = Vec.with_capacity(rows + 1)
+    offsets.push(0)
+    StringCol { bytes: Vec.with_capacity_u8(bytes), offsets: move offsets }
+}
+
+/// Number of values.
+@inline(always)
+pub fn StringCol.len(s: StringCol) -> u64 {
+    s.offsets.len() - 1
+}
+
+/// Borrow value `i`'s bytes.
+@inline(always)
+pub fn StringCol.get(s: StringCol, i: u64) -> [u8] {
+    s.bytes[s.offsets[i]..s.offsets[i + 1]]
+}
+
+/// Append one value.
+@inline
+pub fn StringCol.push(mut s: StringCol, v: [u8]) {
+    s.bytes.push_bytes(v)
+    s.offsets.push(s.bytes.len())
+}
+
+/// Append one empty value (used for null slots).
+@inline
+pub fn StringCol.push_empty(mut s: StringCol) {
+    s.offsets.push(s.bytes.len())
+}
+
+/// Build from a list of strings (convenience for tests and small tables).
+pub fn StringCol.from_strs(vals: [str]) -> StringCol {
+    let s = StringCol.new()
+    for v in vals {
+        s.push(v)
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Columns
+// ---------------------------------------------------------------------------------------------
+
+/// Typed column storage.
+@derive(Eq, Show)
+pub enum ColumnData {
+    Int64 { v: Vec<i64> }
+    Float64 { v: Vec<f64> }
+    Timestamp { v: Vec<i64>, unit: TimeUnit }
+    Utf8 { s: StringCol }
+}
+
+/// A named column with optional validity (`.None` = no nulls).
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str,
+    pub data: ColumnData,
+    pub validity: Option<NullBitmap>,
+}
+
+/// An `Int64` column without nulls.
+pub fn Column.from_i64(name: str, move v: Vec<i64>) -> Column {
+    Column { name: name.clone(), data: .Int64 { v: move v }, validity: .None }
+}
+
+/// A `Float64` column without nulls.
+pub fn Column.from_f64(name: str, move v: Vec<f64>) -> Column {
+    Column { name: name.clone(), data: .Float64 { v: move v }, validity: .None }
+}
+
+/// A `Timestamp` column without nulls.
+pub fn Column.from_timestamps(name: str, move v: Vec<i64>, unit: TimeUnit) -> Column {
+    Column { name: name.clone(), data: .Timestamp { v: move v, unit: unit }, validity: .None }
+}
+
+/// A `Utf8` column without nulls.
+pub fn Column.from_strings(name: str, move s: StringCol) -> Column {
+    Column { name: name.clone(), data: .Utf8 { s: move s }, validity: .None }
+}
+
+/// Replace the validity bitmap (fails when its length disagrees with the column).
+pub fn Column.with_validity(move c: Column, move validity: Option<NullBitmap>) -> Column fails { BtsError } {
+    if validity is .Some(b) && b.len != c.len() {
+        fail BtsError.Invalid { msg: "validity length ${b.len} != column '${c.name}' length ${c.len()}" }
+    }
+    // Normalize: a bitmap with zero nulls is dropped so kernels keep the fast path.
+    let keep: Option<NullBitmap> = match move validity {
+        .Some(b) => if b.null_count == 0 { .None } else { .Some(b) },
+        .None => .None,
+    }
+    Column { validity: move keep, ..c }
+}
+
+/// Number of rows.
+pub fn Column.len(c: Column) -> u64 {
+    match c.data {
+        .Int64 { v } => v.len(),
+        .Float64 { v } => v.len(),
+        .Timestamp { v, .. } => v.len(),
+        .Utf8 { s } => s.len(),
+    }
+}
+
+/// Logical type.
+pub fn Column.col_type(c: Column) -> ColType {
+    match c.data {
+        .Int64 { .. } => .Int64,
+        .Float64 { .. } => .Float64,
+        .Timestamp { unit, .. } => .Timestamp { unit: unit },
+        .Utf8 { .. } => .Utf8,
+    }
+}
+
+/// Number of null rows.
+pub fn Column.null_count(c: Column) -> u64 {
+    match c.validity {
+        .Some(b) => b.null_count,
+        .None => 0,
+    }
+}
+
+/// Whether row `i` is null.
+@inline
+pub fn Column.is_null(c: Column, i: u64) -> bool {
+    match c.validity {
+        .Some(b) => b.is_null(i),
+        .None => false,
+    }
+}
+
+/// For `Int64`/`Timestamp` columns without nulls: `true` when values never decrease.
+/// Other types and columns with nulls report `false` (unknown order is never "sorted").
+pub fn Column.is_sorted(c: Column) -> bool {
+    if c.validity.is_some() {
+        return false
+    }
+    match c.data {
+        .Int64 { v } => i64_sorted(v),
+        .Timestamp { v, .. } => i64_sorted(v),
+        .Float64 { .. } | .Utf8 { .. } => false,
+    }
+}
+
+priv fn i64_sorted(v: [i64]) -> bool {
+    let n = v.len()
+    if n < 2 {
+        return true
+    }
+    for i in 1..n {
+        if v[i] < v[i - 1] {
+            return false
+        }
+    }
+    true
+}
+
+/// Copy rows `[start, start + len)` (clamped to the column) into a new column.
+pub fn Column.slice(c: Column, start: u64, len: u64) -> Column {
+    let n = c.len()
+    let a: u64 = if start < n { start } else { n }
+    let b: u64 = if len < n - a { a + len } else { n }
+    let data: ColumnData = match c.data {
+        .Int64 { v } => .Int64 { v: v.view_of()[a..b].to_vec() },
+        .Float64 { v } => .Float64 { v: v.view_of()[a..b].to_vec() },
+        .Timestamp { v, unit } => .Timestamp { v: v.view_of()[a..b].to_vec(), unit: unit },
+        .Utf8 { s } => {
+            let lo: u64 = s.offsets[a]
+            let hi: u64 = s.offsets[b]
+            let out = StringCol.with_capacity(b - a, hi - lo)
+            out.bytes.push_bytes(s.bytes[lo..hi])
+            for i in (a + 1)..(b + 1) {
+                out.offsets.push(s.offsets[i] - lo)
+            }
+            .Utf8 { s: move out }
+        },
+    }
+    let validity: Option<NullBitmap> = match c.validity {
+        .Some(bm) => {
+            let vb = ValidityBuilder.new(b - a)
+            for i in a..b {
+                vb.push(bm.is_valid(i))
+            }
+            vb.finish()
+        },
+        .None => .None,
+    }
+    Column { name: c.name.clone(), data: move data, validity: move validity }
+}

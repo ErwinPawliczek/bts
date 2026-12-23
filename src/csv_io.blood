@@ -1,0 +1,759 @@
+/// CSV reading (two-pass: whole-file type inference, then typed parsing into pre-sized columns),
+/// CSV writing, and an aligned terminal table printer.
+///
+/// Null and quoting rules (chosen so `bts` output reads back exactly):
+/// - An unquoted empty cell or an unquoted `null`, `NULL`, `NA`, or `N/A` is null in every column.
+/// - A quoted cell is literal text in a string column, so `""` is the empty string and `"NA"` is
+///   the two letters; in numeric and timestamp columns quoted numbers parse as numbers and quoted
+///   empty or null tokens are null.
+/// - `NaN`, `inf`, and `-inf` are float values (not nulls).
+/// - The writer prints nulls as empty cells and quotes empty strings, null tokens, and any text
+///   containing the delimiter, a quote, CR, or LF.
+namespace bts
+
+priv const Q: u8 = 34u8
+priv const LF: u8 = 10u8
+priv const CR: u8 = 13u8
+
+priv const K_INT: u8 = 1u8
+priv const K_FLOAT: u8 = 2u8
+priv const K_STR: u8 = 4u8
+
+/// How to read a CSV file.
+pub struct CsvOptions {
+    /// Field separator (`,` by default; `\t` for TSV).
+    pub delimiter: u8 = 44u8
+    /// Whether the first record holds column names (otherwise `column_1`, `column_2`, ...).
+    pub has_header: bool = true
+    /// Columns to load, in output order (empty = every column in file order).
+    pub columns: Vec<str> = []
+    /// Columns to parse as timestamps (integers in `ts_unit`, or ISO-8601 text).
+    pub timestamp_cols: Vec<str> = []
+    /// Unit of timestamp columns (integer cells are counted in this unit).
+    pub ts_unit: TimeUnit = .Us
+    /// Load at most this many data rows (types are still inferred from the whole file).
+    pub max_rows: Option<u64> = .None
+}
+
+/// Default options: comma-separated with a header row.
+pub fn CsvOptions.default() -> CsvOptions {
+    CsvOptions {}
+}
+
+/// How to write CSV.
+@derive(Copy)
+pub struct CsvWriteOptions {
+    pub delimiter: u8 = 44u8
+    pub header: bool = true
+}
+
+/// Default writer options: comma-separated with a header row.
+pub fn CsvWriteOptions.default() -> CsvWriteOptions {
+    CsvWriteOptions {}
+}
+
+/// One field of a record as byte bounds into the input (quoted spans exclude the outer quotes).
+@derive(Copy)
+priv struct Field {
+    priv start: u64,
+    priv end: u64,
+    priv quoted: bool,
+    priv escaped: bool,
+}
+
+priv fn line_of(data: [u8], offset: u64) -> u64 {
+    let end: u64 = if offset < data.len() { offset } else { data.len() }
+    let line: u64 = 1
+    let p: u64 = 0
+    while p < end {
+        let q = std.bytes.find_byte(data, p, end, LF)
+        if q >= end {
+            break
+        }
+        line += 1
+        p = q + 1
+    }
+    line
+}
+
+priv fn csv_err(data: [u8], offset: u64, msg: str) -> BtsError {
+    BtsError.Csv { line: line_of(data, offset), msg: msg.clone() }
+}
+
+/// Scan one record starting at `pos0` into `fields` (cleared first); returns the offset just past
+/// the record's line terminator (or `data.len()`).
+priv fn scan_record(data: [u8], pos0: u64, delim: u8, mut fields: Vec<Field>) -> u64 fails { BtsError } {
+    fields.clear()
+    let n: u64 = data.len()
+    let pos: u64 = pos0
+    while true {
+        if pos < n && data[pos] == Q {
+            let start: u64 = pos + 1
+            let p: u64 = start
+            let q: u64 = n
+            let escaped: bool = false
+            while true {
+                q = std.bytes.find_byte(data, p, n, Q)
+                if q >= n {
+                    fail csv_err(data, pos, "unterminated quoted field")
+                }
+                if q + 1 < n && data[q + 1] == Q {
+                    escaped = true
+                    p = q + 2
+                } else {
+                    break
+                }
+            }
+            fields.push(Field { start: start, end: q, quoted: true, escaped: escaped })
+            pos = q + 1
+            if pos >= n {
+                return n
+            }
+            let c: u8 = data[pos]
+            if c == delim {
+                pos += 1
+            } else if c == LF {
+                return pos + 1
+            } else if c == CR {
+                return if pos + 1 < n && data[pos + 1] == LF { pos + 2 } else { pos + 1 }
+            } else {
+                fail csv_err(data, pos, "unexpected character after a closing quote")
+            }
+        } else {
+            let e: u64 = std.bytes.find_byte3(data, pos, n, delim, LF, CR)
+            fields.push(Field { start: pos, end: e, quoted: false, escaped: false })
+            if e >= n {
+                return n
+            }
+            let c: u8 = data[e]
+            if c == delim {
+                pos = e + 1
+            } else if c == LF {
+                return e + 1
+            } else {
+                return if e + 1 < n && data[e + 1] == LF { e + 2 } else { e + 1 }
+            }
+        }
+    }
+    pos
+}
+
+/// Whether `b` is one of the null tokens (`""`, `null`, `NULL`, `NA`, `N/A`).
+pub fn is_null_token(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n == 0 {
+        true
+    } else if n == 2 {
+        b[0] == 'N' && b[1] == 'A'
+    } else if n == 3 {
+        b[0] == 'N' && b[1] == '/' && b[2] == 'A'
+    } else if n == 4 {
+        b.eq("null") || b.eq("NULL")
+    } else {
+        false
+    }
+}
+
+/// Append field `f`'s text to `out`, collapsing `""` to `"` for escaped quoted fields.
+priv fn push_unescaped(data: [u8], f: Field, mut out: Vec<u8>) {
+    if !f.escaped {
+        out.push_bytes(data[f.start..f.end])
+        return
+    }
+    let p: u64 = f.start
+    while p < f.end {
+        let q = std.bytes.find_byte(data, p, f.end, Q)
+        out.push_bytes(data[p..q])
+        if q >= f.end {
+            break
+        }
+        out.push_byte(Q)
+        p = q + 2
+    }
+}
+
+priv fn field_text(data: [u8], f: Field) -> str {
+    let v: Vec<u8> = Vec.new()
+    push_unescaped(data, f, mut v)
+    std.text.from_utf8_lossy(v)
+}
+
+/// Classify one non-null cell for type inference (`seen` = kinds already seen in the column; once
+/// a column holds floats, integers no longer change its type, so only the float parse runs).
+priv fn classify(b: [u8], seen: u8) -> u8 {
+    let c0: u8 = b[0]
+    let numeric_start: bool = (c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+' || c0 == '.'
+        || c0 == 'n' || c0 == 'N' || c0 == 'i' || c0 == 'I'
+    if !numeric_start {
+        return K_STR
+    }
+    if (seen & K_FLOAT) == 0u8 {
+        let is_int: bool = try { let _ = std.num.parse_i64_bytes(b)?; true } catch { std.Malformed { .. } | std.Overflow { .. } => false }
+        if is_int {
+            return K_INT
+        }
+    }
+    let is_float: bool = try { let _ = std.num.parse_f64_bytes(b)?; true } catch { std.Malformed { .. } => false }
+    if is_float { K_FLOAT } else { K_STR }
+}
+
+/// Whether `b` is an optionally signed run of ASCII digits.
+priv fn is_integer_text(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    let from: u64 = if n > 0 && (b[0] == '-' || b[0] == '+') { 1 } else { 0 }
+    if from >= n {
+        return false
+    }
+    for i in from..n {
+        if b[i] < '0' || b[i] > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Per-column typed accumulator for pass 2.
+priv struct ColBuilder {
+    priv ty: ColType,
+    priv ints: Vec<i64>,
+    priv floats: Vec<f64>,
+    priv strs: StringCol,
+    priv valid: ValidityBuilder,
+}
+
+priv fn ColBuilder.new(ty: ColType, rows: u64, str_bytes: u64) -> ColBuilder {
+    let ints: Vec<i64> = match ty {
+        .Int64 | .Timestamp { .. } => Vec.with_capacity(rows),
+        .Float64 | .Utf8 => Vec.new(),
+    }
+    let floats: Vec<f64> = if ty == .Float64 { Vec.with_capacity(rows) } else { Vec.new() }
+    let strs: StringCol = if ty == .Utf8 { StringCol.with_capacity(rows, str_bytes) } else { StringCol.new() }
+    ColBuilder { ty: ty, ints: move ints, floats: move floats, strs: move strs, valid: ValidityBuilder.new(rows) }
+}
+
+priv fn ColBuilder.push_null(mut cb: ColBuilder) {
+    match cb.ty {
+        .Int64 | .Timestamp { .. } => cb.ints.push(0),
+        .Float64 => cb.floats.push(0.0),
+        .Utf8 => cb.strs.push_empty(),
+    }
+    cb.valid.push_null_run(1)
+}
+
+priv fn ColBuilder.finish(move cb: ColBuilder, name: str) -> Column {
+    let ColBuilder { ty, ints, floats, strs, valid } = move cb
+    let data: ColumnData = match ty {
+        .Int64 => .Int64 { v: move ints },
+        .Float64 => .Float64 { v: move floats },
+        .Timestamp { unit } => .Timestamp { v: move ints, unit: unit },
+        .Utf8 => .Utf8 { s: move strs },
+    }
+    Column { name: name.clone(), data: move data, validity: valid.finish() }
+}
+
+/// Parse one cell into `cb` (types were fixed by inference, so numeric parses cannot fail
+/// except for timestamps, which report the offending text).
+priv fn ColBuilder.push_cell(mut cb: ColBuilder, data: [u8], f: Field, name: str) fails { BtsError } {
+    let b: [u8] = data[f.start..f.end]
+    match cb.ty {
+        .Utf8 => {
+            if !f.quoted && is_null_token(b) {
+                cb.push_null()
+            } else {
+                push_unescaped(data, f, mut cb.strs.bytes)
+                cb.strs.offsets.push(cb.strs.bytes.len())
+                cb.valid.push_valid_run(1)
+            }
+        },
+        .Int64 => {
+            if is_null_token(b) {
+                cb.push_null()
+            } else {
+                let v: i64 = std.num.parse_i64_bytes(b) catch {
+                    _ => fail csv_err(data, f.start, "column '$name': '${field_text(data, f)}' is not an integer"),
+                }
+                cb.ints.push(v)
+                cb.valid.push_valid_run(1)
+            }
+        },
+        .Float64 => {
+            if is_null_token(b) {
+                cb.push_null()
+            } else {
+                let v: f64 = std.num.parse_f64_bytes(b) catch {
+                    _ => fail csv_err(data, f.start, "column '$name': '${field_text(data, f)}' is not a number"),
+                }
+                cb.floats.push(v)
+                cb.valid.push_valid_run(1)
+            }
+        },
+        .Timestamp { unit } => {
+            if is_null_token(b) {
+                cb.push_null()
+            } else if is_integer_text(b) {
+                let v: i64 = std.num.parse_i64_bytes(b) catch {
+                    _ => fail csv_err(data, f.start, "column '$name': integer timestamp '${field_text(data, f)}' is out of range"),
+                }
+                cb.ints.push(v)
+                cb.valid.push_valid_run(1)
+            } else {
+                let v: i64 = parse_iso_timestamp(b, unit) catch {
+                    TsParseError { msg } => fail csv_err(data, f.start, "column '$name': $msg"),
+                }
+                cb.ints.push(v)
+                cb.valid.push_valid_run(1)
+            }
+        },
+    }
+}
+
+/// Read a CSV file from disk.
+pub fn read_csv(path: str, opts: CsvOptions) -> Table needs { std.sys.Fs } fails { BtsError } {
+    let buf = std.sys.Fs.read_regular_bounded(path, MAX_INPUT_BYTES) catch {
+        std.sys.IoError { kind, path: p } => fail io_error(path, std.sys.IoError { kind: kind, path: p }),
+    }
+    parse_csv(buf.view_of(), opts)?
+}
+
+/// Largest input file `bts` reads into memory (64 GiB).
+pub const MAX_INPUT_BYTES: u64 = 68_719_476_736
+
+/// Parse CSV bytes into a table (see the module docs for null and quoting rules).
+pub fn parse_csv(data_all: [u8], opts: CsvOptions) -> Table fails { BtsError } {
+    let delim: u8 = opts.delimiter
+    if delim == Q || delim == LF || delim == CR {
+        fail BtsError.Usage { msg: "the CSV delimiter cannot be a quote or a line break" }
+    }
+    // Skip a UTF-8 byte-order mark.
+    let skip: u64 = if data_all.len() >= 3 && data_all[0] == 0xefu8 && data_all[1] == 0xbbu8 && data_all[2] == 0xbfu8 { 3 } else { 0 }
+    let data: [u8] = data_all[skip..data_all.len()]
+    let n: u64 = data.len()
+    let fields: Vec<Field> = Vec.with_capacity(64)
+
+    // Header (or synthetic names from the first record's width).
+    let names: Vec<str> = Vec.new()
+    let body_start: u64 = 0
+    if n > 0 {
+        let after: u64 = scan_record(data, 0, delim, mut fields)?
+        for i in 0..fields.len() {
+            if opts.has_header {
+                let nm: str = field_text(data, fields[i])
+                names.push(if nm.is_empty() { "column_${i + 1}" } else { nm })
+            } else {
+                names.push("column_${i + 1}")
+            }
+        }
+        body_start = if opts.has_header { after } else { 0 }
+    }
+    for i in 0..names.len() {
+        for j in 0..i {
+            if names[i] == names[j] {
+                fail BtsError.Csv { line: 1, msg: "duplicate column name '${names[i]}'" }
+            }
+        }
+    }
+    let ncols: u64 = names.len()
+
+    // Resolve the selection (output order) and timestamp columns.
+    let sel: Vec<u64> = Vec.new()
+    if opts.columns.is_empty() {
+        for i in 0..ncols {
+            sel.push(i)
+        }
+    } else {
+        for want in opts.columns {
+            let at: u64 = for i in 0..ncols {
+                if names[i] == want {
+                    break i
+                }
+            } else {
+                fail BtsError.ColumnNotFound { name: want.clone(), available: std.text.join(names, ", ") }
+            }
+            if sel.contains(at) {
+                fail BtsError.Usage { msg: "column '$want' selected twice" }
+            }
+            sel.push(at)
+        }
+    }
+    let is_ts: Vec<bool> = Vec.filled(ncols, false)
+    for want in opts.timestamp_cols {
+        let at: u64 = for i in 0..ncols {
+            if names[i] == want {
+                break i
+            }
+        } else {
+            fail BtsError.ColumnNotFound { name: want.clone(), available: std.text.join(names, ", ") }
+        }
+        is_ts[at] = true
+    }
+
+    // Pass 1: validate structure, count rows, infer types, size string buffers.
+    let kinds: Vec<u8> = Vec.filled(ncols, 0u8)
+    let str_bytes: Vec<u64> = Vec.filled(ncols, 0u64)
+    let rows: u64 = 0
+    let limit: u64 = opts.max_rows ?? std.u64.MAX
+    let pos: u64 = body_start
+    while pos < n {
+        let rec_start: u64 = pos
+        pos = scan_record(data, pos, delim, mut fields)?
+        if ncols > 1 && fields.len() == 1 && !fields[0].quoted && fields[0].start == fields[0].end {
+            continue
+        }
+        if fields.len() != ncols {
+            fail csv_err(data, rec_start, "expected $ncols fields, found ${fields.len()}")
+        }
+        for k in 0..sel.len() {
+            let ci: u64 = sel[k]
+            if is_ts[ci] {
+                continue
+            }
+            let f: Field = fields[ci]
+            let len: u64 = f.end - f.start
+            str_bytes[ci] += len
+            if (kinds[ci] & K_STR) != 0u8 {
+                continue
+            }
+            if f.escaped {
+                kinds[ci] = kinds[ci] | K_STR
+                continue
+            }
+            let b: [u8] = data[f.start..f.end]
+            if is_null_token(b) {
+                continue
+            }
+            kinds[ci] = kinds[ci] | classify(b, kinds[ci])
+        }
+        rows += 1
+    }
+    let out_rows: u64 = if rows < limit { rows } else { limit }
+
+    let builders: Vec<ColBuilder> = Vec.with_capacity(sel.len())
+    for k in 0..sel.len() {
+        let ci: u64 = sel[k]
+        let kd: u8 = kinds[ci]
+        let ty: ColType = if is_ts[ci] {
+            .Timestamp { unit: opts.ts_unit }
+        } else if (kd & K_STR) != 0u8 || kd == 0u8 {
+            .Utf8
+        } else if (kd & K_FLOAT) != 0u8 {
+            .Float64
+        } else {
+            .Int64
+        }
+        builders.push(ColBuilder.new(ty, out_rows, str_bytes[ci]))
+    }
+
+    // Pass 2: parse cells straight into typed, pre-sized columns.
+    let done: u64 = 0
+    pos = body_start
+    while pos < n && done < out_rows {
+        pos = scan_record(data, pos, delim, mut fields)?
+        if ncols > 1 && fields.len() == 1 && !fields[0].quoted && fields[0].start == fields[0].end {
+            continue
+        }
+        for k in 0..sel.len() {
+            let ci: u64 = sel[k]
+            builders[k].push_cell(data, fields[ci], names[ci])?
+        }
+        done += 1
+    }
+
+    let t = Table.new()
+    let k: u64 = 0
+    for cb in move builders {
+        t.columns.push(cb.finish(names[sel[k]]))
+        k += 1
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------------------------
+
+priv fn needs_quotes(b: [u8], delim: u8) -> bool {
+    if is_null_token(b) {
+        return true
+    }
+    for c in b {
+        if c == delim || c == Q || c == LF || c == CR {
+            return true
+        }
+    }
+    false
+}
+
+/// Append `b` as one CSV field, quoting and doubling quotes when needed.
+pub fn push_csv_field(mut out: std.bytes.Bytes, b: [u8], delim: u8) {
+    if !needs_quotes(b, delim) {
+        out.push_bytes(b)
+        return
+    }
+    out.push_byte(Q)
+    let p: u64 = 0
+    let n: u64 = b.len()
+    while p < n {
+        let q = std.bytes.find_byte(b, p, n, Q)
+        out.push_bytes(b[p..q])
+        if q >= n {
+            break
+        }
+        out.push_bytes("\"\"")
+        p = q + 1
+    }
+    out.push_byte(Q)
+}
+
+/// Append the text of non-null cell `row` of `c` (strings unquoted, raw bytes).
+pub fn push_cell_text(mut out: std.bytes.Bytes, c: Column, row: u64) {
+    match c.data {
+        .Int64 { v } => out.push_i64(v[row]),
+        .Float64 { v } => push_f64(mut out, v[row]),
+        .Timestamp { v, unit } => push_timestamp(mut out, v[row], unit),
+        .Utf8 { s } => out.push_bytes(s.get(row)),
+    }
+}
+
+/// Append the CSV header line for `t`.
+pub fn write_csv_header(t: Table, opts: CsvWriteOptions, mut out: std.bytes.Bytes) {
+    for j in 0..t.columns.len() {
+        if j > 0 {
+            out.push_byte(opts.delimiter)
+        }
+        let nm: [u8] = t.columns[j].name
+        if nm.len() == 0 {
+            out.push_bytes("\"\"")
+        } else {
+            push_csv_field(mut out, nm, opts.delimiter)
+        }
+    }
+    out.push_byte(LF)
+}
+
+/// Append data rows `[start, start + count)` (clamped) of `t` as CSV lines.
+pub fn write_csv_rows(t: Table, start: u64, count: u64, opts: CsvWriteOptions, mut out: std.bytes.Bytes) {
+    let n: u64 = t.num_rows()
+    let a: u64 = if start < n { start } else { n }
+    let b: u64 = if count < n - a { a + count } else { n }
+    let m: u64 = t.columns.len()
+    for i in a..b {
+        for j in 0..m {
+            if j > 0 {
+                out.push_byte(opts.delimiter)
+            }
+            let c = t.columns[j]
+            if c.is_null(i) {
+                continue
+            }
+            match c.data {
+                .Utf8 { s } => push_csv_field(mut out, s.get(i), opts.delimiter),
+                .Int64 { .. } | .Float64 { .. } | .Timestamp { .. } => push_cell_text(mut out, c, i),
+            }
+        }
+        out.push_byte(LF)
+    }
+}
+
+/// The whole table as CSV text.
+pub fn write_csv(t: Table, opts: CsvWriteOptions, mut out: std.bytes.Bytes) {
+    if opts.header {
+        write_csv_header(t, opts, mut out)
+    }
+    write_csv_rows(t, 0, t.num_rows(), opts, mut out)
+}
+
+/// Write `t` as CSV to `path` (replacing it).
+pub fn write_csv_file(t: Table, path: str, opts: CsvWriteOptions) needs { std.sys.Fs } fails { BtsError } {
+    let out = std.bytes.Bytes.new()
+    write_csv(t, opts, mut out)
+    std.sys.Fs.write(path, out.into_vec()) catch {
+        std.sys.IoError { kind, path: p } => fail io_error(path, std.sys.IoError { kind: kind, path: p }),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Terminal table
+// ---------------------------------------------------------------------------------------------
+
+/// How to render a table for a terminal.
+@derive(Copy)
+pub struct PrintOptions {
+    /// Longest cell (in characters) before truncation with `…`.
+    pub max_cell_chars: u64 = 40
+    /// Print the type row under the header.
+    pub show_types: bool = true
+    /// Print the `[R rows x C columns]` line after the cells.
+    pub show_footer: bool = true
+}
+
+/// Default printing options.
+pub fn PrintOptions.default() -> PrintOptions {
+    PrintOptions {}
+}
+
+priv fn char_count(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in b {
+        if (c & 0xc0u8) != 0x80u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Display form of a cell: control characters escaped, truncated to `max_chars` characters.
+priv fn display_text(raw: [u8], max_chars: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(raw.len())
+    let chars: u64 = 0
+    let i: u64 = 0
+    let n: u64 = raw.len()
+    let cut: bool = false
+    while i < n {
+        let c: u8 = raw[i]
+        // Length of this UTF-8 sequence (invalid lead bytes count as 1).
+        let w: u64 = if c < 0x80u8 { 1 } else if c >= 0xf0u8 { 4 } else if c >= 0xe0u8 { 3 } else if c >= 0xc0u8 { 2 } else { 1 }
+        let w2: u64 = if i + w <= n { w } else { 1 }
+        if chars + 1 > max_chars && max_chars > 0 {
+            cut = true
+            break
+        }
+        if c == LF {
+            out.push_bytes("\\n")
+        } else if c == CR {
+            out.push_bytes("\\r")
+        } else if c == 9u8 {
+            out.push_bytes("\\t")
+        } else if c < 32u8 {
+            out.push_byte('?')
+        } else {
+            out.push_bytes(raw[i..i + w2])
+        }
+        chars += 1
+        i += w2
+    }
+    if cut {
+        // Replace the last character with an ellipsis.
+        let back: u64 = out.len()
+        while back > 0 {
+            back -= 1
+            if (out[back] & 0xc0u8) != 0x80u8 {
+                break
+            }
+        }
+        out.truncate(back)
+        out.push_bytes("…")
+    }
+    out
+}
+
+priv fn push_spaces(mut out: std.bytes.Bytes, n: u64) {
+    for _ in 0..n {
+        out.push_byte(' ')
+    }
+}
+
+/// Render rows `[start, start + count)` (clamped) of `t` as an aligned text table: header, type
+/// row, rule, cells (`null` for nulls; numbers right-aligned), then a `[R rows x C columns]` line.
+pub fn render_table(t: Table, start: u64, count: u64, opts: PrintOptions, mut out: std.bytes.Bytes) {
+    let n: u64 = t.num_rows()
+    let a: u64 = if start < n { start } else { n }
+    let b: u64 = if count < n - a { a + count } else { n }
+    let m: u64 = t.columns.len()
+    let cells: Vec<Vec<Vec<u8>>> = Vec.with_capacity(m)
+    let widths: Vec<u64> = Vec.with_capacity(m)
+    let scratch = std.bytes.Bytes.new()
+    for j in 0..m {
+        let c = t.columns[j]
+        let col_cells: Vec<Vec<u8>> = Vec.with_capacity(b - a)
+        let w: u64 = char_count(display_text(c.name, opts.max_cell_chars))
+        if opts.show_types {
+            let tl: u64 = c.col_type().label().len()
+            if tl > w {
+                w = tl
+            }
+        }
+        for i in a..b {
+            let txt: Vec<u8> = if c.is_null(i) {
+                std.bytes.of_str("null")
+            } else {
+                scratch.clear()
+                push_cell_text(mut scratch, c, i)
+                display_text(scratch.view_of(), opts.max_cell_chars)
+            }
+            let cw: u64 = char_count(txt)
+            if cw > w {
+                w = cw
+            }
+            col_cells.push(move txt)
+        }
+        cells.push(move col_cells)
+        widths.push(w)
+    }
+    // Header and type rows.
+    for j in 0..m {
+        if j > 0 {
+            out.push_bytes("  ")
+        }
+        let name: Vec<u8> = display_text(t.columns[j].name, opts.max_cell_chars)
+        out.push_bytes(name)
+        if j + 1 < m {
+            push_spaces(mut out, widths[j] - char_count(name))
+        }
+    }
+    out.push_byte(LF)
+    if opts.show_types {
+        for j in 0..m {
+            if j > 0 {
+                out.push_bytes("  ")
+            }
+            let tl: str = t.columns[j].col_type().label()
+            out.push_str(tl)
+            if j + 1 < m {
+                push_spaces(mut out, widths[j] - tl.len())
+            }
+        }
+        out.push_byte(LF)
+    }
+    for j in 0..m {
+        if j > 0 {
+            out.push_bytes("  ")
+        }
+        for _ in 0..widths[j] {
+            out.push_byte('-')
+        }
+    }
+    out.push_byte(LF)
+    for r in 0..(b - a) {
+        for j in 0..m {
+            if j > 0 {
+                out.push_bytes("  ")
+            }
+            let txt = cells[j][r]
+            let pad: u64 = widths[j] - char_count(txt)
+            let right: bool = t.columns[j].col_type().is_numeric()
+            if right {
+                push_spaces(mut out, pad)
+                out.push_bytes(txt)
+            } else {
+                out.push_bytes(txt)
+                if j + 1 < m {
+                    push_spaces(mut out, pad)
+                }
+            }
+        }
+        out.push_byte(LF)
+    }
+    if !opts.show_footer {
+        return
+    }
+    out.push_bytes("[")
+    out.push_u64(n)
+    out.push_bytes(if n == 1 { " row x " } else { " rows x " })
+    out.push_u64(m)
+    out.push_bytes(if m == 1 { " column" } else { " columns" })
+    if b - a < n {
+        out.push_bytes(", showing ")
+        out.push_u64(b - a)
+    }
+    out.push_bytes("]\n")
+}

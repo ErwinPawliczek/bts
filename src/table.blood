@@ -1,0 +1,109 @@
+/// `Table`: an ordered set of equally long, uniquely named columns.
+namespace bts
+
+/// Ordered, equally long, uniquely named columns.
+@derive(Eq, Show)
+pub struct Table {
+    pub columns: Vec<Column>,
+}
+
+/// A table with no columns (and therefore no rows).
+pub fn Table.new() -> Table {
+    Table { columns: Vec.new() }
+}
+
+/// Build a table from columns, checking equal lengths and unique names.
+pub fn Table.from_columns(move cols: Vec<Column>) -> Table fails { BtsError } {
+    let t = Table.new()
+    for c in move cols {
+        t.push_column(move c)?
+    }
+    t
+}
+
+/// Number of rows (0 for a table without columns).
+pub fn Table.num_rows(t: Table) -> u64 {
+    if t.columns.is_empty() { 0 } else { t.columns[0].len() }
+}
+
+/// Number of columns.
+pub fn Table.num_cols(t: Table) -> u64 {
+    t.columns.len()
+}
+
+/// Column names in order.
+pub fn Table.names(t: Table) -> Vec<str> {
+    [c.name.clone() for c in t.columns]
+}
+
+/// Index of the column called `name`.
+pub fn Table.col_index(t: Table, name: str) -> Option<u64> {
+    for i in 0..t.columns.len() {
+        if t.columns[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Borrow the column called `name`.
+pub fn Table.col(t: Table, name: str) -> view Column fails { BtsError } {
+    match t.col_index(name) {
+        .Some(i) => t.columns[i],
+        .None => fail BtsError.ColumnNotFound { name: name.clone(), available: std.text.join(t.names(), ", ") },
+    }
+}
+
+/// Borrow column `i`.
+pub fn Table.col_at(t: Table, i: u64) -> view Column {
+    t.columns[i]
+}
+
+/// Append a column (fails on a duplicate name or a length mismatch).
+pub fn Table.push_column(mut t: Table, move c: Column) fails { BtsError } {
+    if t.col_index(c.name).is_some() {
+        fail BtsError.Invalid { msg: "duplicate column name '${c.name}'" }
+    }
+    if !t.columns.is_empty() && c.len() != t.num_rows() {
+        fail BtsError.Invalid { msg: "column '${c.name}' has ${c.len()} rows, table has ${t.num_rows()}" }
+    }
+    t.columns.push(move c)
+}
+
+/// Copy rows `[start, start + len)` (clamped) of every column into a new table.
+pub fn Table.slice(t: Table, start: u64, len: u64) -> Table {
+    Table { columns: [c.slice(start, len) for c in t.columns] }
+}
+
+/// The first `n` rows (a copy).
+pub fn Table.head(t: Table, n: u64) -> Table {
+    t.slice(0, n)
+}
+
+/// Keep only the named columns, in the given order (consumes `t`; no data is copied).
+pub fn Table.select(move t: Table, names: [str]) -> Table fails { BtsError } {
+    for n in names {
+        if t.col_index(n).is_none() {
+            fail BtsError.ColumnNotFound { name: n.clone(), available: std.text.join(t.names(), ", ") }
+        }
+    }
+    let slots: Vec<Option<Column>> = Vec.with_capacity(t.columns.len())
+    for c in move t.columns {
+        slots.push(.Some(c))
+    }
+    let out = Table.new()
+    for n in names {
+        let at: u64 = for i in 0..slots.len() {
+            if slots[i] is .Some(c) && c.name == n {
+                break i
+            }
+        } else {
+            fail BtsError.Invalid { msg: "column '$n' selected twice" }
+        }
+        let taken: Option<Column> = std.Vec.replace(mut slots, at, .None) ?? .None
+        if taken is .Some(c) {
+            out.columns.push(move c)
+        }
+    }
+    out
+}

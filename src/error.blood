@@ -1,0 +1,54 @@
+/// `BtsError`: every failure the `bts` library and CLI report, each variant carrying enough
+/// context for a one-line, actionable message.
+namespace bts
+
+/// A failure from loading, converting, or writing a table.
+@derive(Eq, Show)
+pub enum BtsError {
+    /// The file system refused an operation on `path`.
+    Io { path: str, msg: str }
+    /// A Parquet file is malformed or uses a feature `bts` does not read.
+    Parquet { path: str, msg: str }
+    /// A CSV file is malformed (`line` is 1-based; 0 when unknown).
+    Csv { line: u64, msg: str }
+    /// A requested column does not exist; `available` lists the real names.
+    ColumnNotFound { name: str, available: str }
+    /// A valid input that `bts` cannot represent (type, encoding, schema shape).
+    Unsupported { msg: str }
+    /// Bad command-line usage.
+    Usage { msg: str }
+    /// A library call with inconsistent arguments (for example mismatched column lengths).
+    Invalid { msg: str }
+}
+
+/// One-line description of `e`, suitable for `error: <message>` output.
+pub fn BtsError.message(e: BtsError) -> str {
+    match e {
+        .Io { path, msg } => "$path: $msg",
+        .Parquet { path, msg } => if path.is_empty() { "parquet: $msg" } else { "$path: parquet: $msg" },
+        .Csv { line, msg } => if line == 0 { "csv: $msg" } else { "csv line $line: $msg" },
+        .ColumnNotFound { name, available } => "column '$name' not found (available: $available)",
+        .Unsupported { msg } => "unsupported: $msg",
+        .Usage { msg } => msg.clone(),
+        .Invalid { msg } => msg.clone(),
+    }
+}
+
+/// Convert a host I/O failure on `path` into a [[BtsError]].
+pub fn io_error(path: str, e: std.sys.IoError) -> BtsError {
+    let why: str = match e.kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "not a regular file or too large",
+        .Other { code } => "I/O error (code $code)",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "operation would block",
+    }
+    BtsError.Io { path: path.clone(), msg: why }
+}
