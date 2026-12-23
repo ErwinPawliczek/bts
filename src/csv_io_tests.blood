@@ -286,3 +286,43 @@ test "validity builder long runs" {
     let bm = vb.finish()
     assert bm is .Some(b) && b.len == 78 && b.null_count == 3 && b.is_valid(69) && b.is_null(70) && b.is_null(72) && b.is_valid(73)
 }
+
+test "csv bool columns infer any letter case and write lowercase" {
+    let t = parse_default("a,b,c\ntrue,FALSE,1\nFalse,,0\nTRUE,NA,true\n")?
+    let a = t.col("a")?
+    assert a.col_type() == .Bool
+    assert a.data == .Bool { v: [true, false, true] }
+    let b = t.col("b")?
+    assert b.col_type() == .Bool
+    assert b.null_count() == 2
+    assert !b.is_null(0)
+    // Bools mixed with numbers are text, kept verbatim.
+    assert t.col("c")?.col_type() == .Utf8
+    assert csv_of(t) == "a,b,c\ntrue,false,1\nfalse,,0\ntrue,,true\n"
+}
+
+test "csv bool lookalikes stay text" {
+    let t = parse_default("x,y,z\ntrue,yes,truex\nt,no,false\n")?
+    assert t.col("x")?.col_type() == .Utf8
+    assert t.col("y")?.col_type() == .Utf8
+    assert t.col("z")?.col_type() == .Utf8
+    assert parse_bool_token("tRuE") == .Some(true)
+    assert parse_bool_token("FaLsE") == .Some(false)
+    assert parse_bool_token("tru") == .None
+    assert parse_bool_token("4rue") == .None
+    assert parse_bool_token("") == .None
+}
+
+test "csv quoted bools are bools and bool columns slice and take" {
+    let t = parse_default("k,v\n\"true\",1\nfalse,2\ntrue,3\n")?
+    let k = t.col("k")?
+    assert k.col_type() == .Bool
+    assert k.slice(1, 2).data == .Bool { v: [false, true] }
+    assert k.take([2, 0, 1]).data == .Bool { v: [true, true, false] }
+    let tn = k.take_or_null([-1, 1])
+    assert tn.is_null(0)
+    assert tn.data == .Bool { v: [false, false] }
+    let out = std.bytes.Bytes.new()
+    render_table(t, 0, 3, PrintOptions.default(), mut out)
+    assert out.into_str_lossy().contains("bool")
+}

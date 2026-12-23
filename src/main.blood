@@ -567,7 +567,7 @@ priv fn cmd_info(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
             nulls.push("${c.null_count()}")
             let s: str = match c.col_type() {
                 .Int64 | .Timestamp { .. } => if c.is_sorted() { "yes" } else { "no" },
-                .Float64 | .Utf8 => "-",
+                .Float64 | .Utf8 | .Bool => "-",
             }
             sorted.push(s)
         }

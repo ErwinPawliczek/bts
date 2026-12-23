@@ -203,6 +203,8 @@ def stored_kind(pf, name):
         return "timestamp[us]"
     if lt.get("Type") == "Date" or ct == "DATE":
         return "timestamp[s]"
+    if phys == "BOOLEAN":
+        return "bool"
     if phys in ("INT32", "INT64"):
         return "i64"
     if phys in ("FLOAT", "DOUBLE"):
@@ -235,6 +237,8 @@ def expected_columns(path, names=None):
             out[name] = (kind, arr.cast(pa.float64()).to_pylist())
         elif kind == "i64":
             out[name] = (kind, arr.cast(pa.int64()).to_pylist())
+        elif kind == "bool":
+            out[name] = (kind, arr.to_pylist())
         else:
             out[name] = (kind, arr.cast(pa.string()).to_pylist())
     return out
@@ -299,6 +303,8 @@ def check_csv_cells(text, expected, order, nrows=None):
                 assert got is None, ctx
             elif kind == "i64":
                 assert got == str(want), ctx
+            elif kind == "bool":
+                assert got == ("true" if want else "false"), ctx
             elif kind == "f64":
                 assert got is not None and same_float(float(got), want), ctx
             elif kind.startswith("timestamp["):
@@ -450,8 +456,8 @@ def parquet_unsupported_and_malformed(ctx):
     d = ctx.tmp / "bad"
     d.mkdir()
     pq.write_table(pa.table({"ok": [1, 2], "flag": [True, False]}), d / "bool.parquet")
-    p = run_bts("head", d / "bool.parquet", ok=False)
-    assert p.returncode == 1 and b"BOOLEAN" in p.stderr and b"flag" in p.stderr, p.stderr
+    # BOOLEAN is supported now (see types_all_writers_exact); DECIMAL below still is not.
+    assert bts_csv(d / "bool.parquet") == "ok,flag\n1,true\n2,false\n"
     assert bts_csv(d / "bool.parquet", "--cols", "ok") == "ok\n1\n2\n"
     pq.write_table(pa.table({"l": [[1], [2, 3]]}), d / "list.parquet")
     p = run_bts("head", d / "list.parquet", ok=False)
@@ -495,6 +501,112 @@ def parquet_empty_and_one_row(ctx):
     check_csv_cells(bts_csv(d / "empty.parquet"), exp, list(exp))
     exp = expected_columns(d / "one.parquet")
     check_csv_cells(bts_csv(d / "one.parquet"), exp, list(exp))
+
+
+def make_types_table(n, seed=11):
+    """bool, every integer width (signed and unsigned, UINT64 within i64), float32, date32."""
+    rnd = random.Random(seed)
+
+    def maybe(v, p=0.15):
+        return None if rnd.random() < p else v
+
+    return pa.table({
+        "b": pa.array([maybe(rnd.random() < 0.5) for _ in range(n)], pa.bool_()),
+        "b_dense": pa.array([i % 3 == 0 for i in range(n)], pa.bool_()),
+        "i8": pa.array([maybe(rnd.randint(-128, 127)) for _ in range(n)], pa.int8()),
+        "i16": pa.array([maybe(rnd.randint(-(2**15), 2**15 - 1)) for _ in range(n)], pa.int16()),
+        "i32": pa.array([maybe(rnd.randint(-(2**31), 2**31 - 1)) for _ in range(n)], pa.int32()),
+        "u8": pa.array([maybe(rnd.randint(0, 255)) for _ in range(n)], pa.uint8()),
+        "u16": pa.array([maybe(rnd.randint(0, 2**16 - 1)) for _ in range(n)], pa.uint16()),
+        "u32": pa.array([maybe(rnd.choice([0, 2**31, 2**32 - 1, rnd.randint(0, 2**32 - 1)])) for _ in range(n)], pa.uint32()),
+        "u64": pa.array([maybe(rnd.choice([0, 2**63 - 1, rnd.randint(0, 2**63 - 1)])) for _ in range(n)], pa.uint64()),
+        "f32": pa.array([maybe(struct.unpack("f", struct.pack("f", rnd.uniform(-1e6, 1e6)))[0]) for _ in range(n)], pa.float32()),
+        "day": pa.array([maybe(rnd.randint(-40000, 40000)) for _ in range(n)], pa.date32()),
+    })
+
+
+@test
+def types_all_writers_exact(ctx):
+    """bool, INT8/16/32, UINT8/16/32/64, FLOAT and DATE from pyarrow (V1/V2, dict/plain/RLE),
+    Polars, and DuckDB load with the right bts types and exact values."""
+    d = ctx.tmp / "types"
+    d.mkdir()
+    tbl = make_types_table(3000)
+    files = {}
+    for name, kw in {
+        "pa_default": {},
+        "pa_plain_v1": {"use_dictionary": False, "column_encoding": {"b": "PLAIN", "b_dense": "PLAIN"}},
+        "pa_v2_rle": {"data_page_version": "2.0", "use_dictionary": False, "compression": "zstd",
+                      "column_encoding": {"b": "RLE", "b_dense": "RLE"}},
+        "pa_small_pages": {"data_page_size": 512, "row_group_size": 700},
+    }.items():
+        files[name] = d / f"{name}.parquet"
+        pq.write_table(tbl, files[name], **kw)
+    files["pl_default"] = d / "pl.parquet"
+    pl.from_arrow(tbl).write_parquet(files["pl_default"])
+    files["pl_rg"] = d / "pl_rg.parquet"
+    pl.from_arrow(tbl).write_parquet(files["pl_rg"], row_group_size=500, compression="uncompressed")
+    con = duckdb.connect()
+    con.register("t", tbl)
+    for name, extra in {"dd_default": "", "dd_v2": ", PARQUET_VERSION V2"}.items():
+        files[name] = d / f"{name}.parquet"
+        con.execute(f"COPY t TO '{files[name]}' (FORMAT parquet{extra})")
+    con.close()
+    want_types = {"b": "bool", "b_dense": "bool", "i8": "i64", "i16": "i64", "i32": "i64", "u8": "i64",
+                  "u16": "i64", "u32": "i64", "u64": "i64", "f32": "f64", "day": "timestamp[s]"}
+    for name, path in files.items():
+        exp = expected_columns(path)
+        assert {k: v[0] for k, v in exp.items()} == want_types, (name, exp.keys())
+        assert info_types(path) == want_types, name
+        try:
+            check_csv_cells(bts_csv(path, "-n", 5000), exp, list(want_types))
+        except AssertionError as e:
+            raise AssertionError(f"{name}: {e}") from None
+
+
+@test
+def parquet_uint64_overflow_is_an_error(ctx):
+    d = ctx.tmp / "u64"
+    d.mkdir()
+    pq.write_table(pa.table({"u": pa.array([5, None, 2**63 - 1], pa.uint64())}), d / "fits.parquet")
+    assert bts_csv(d / "fits.parquet") == f"u\n5\n\n{2**63 - 1}\n"
+    for big in (2**63, 2**64 - 1):
+        tbl = pa.table({"k": [1, 2, 3], "u": pa.array([1, None, big], pa.uint64())})
+        for writer in ("pyarrow", "duckdb"):
+            path = d / f"big_{writer}.parquet"
+            if writer == "pyarrow":
+                pq.write_table(tbl, path)
+            else:
+                con = duckdb.connect()
+                con.register("t", tbl)
+                con.execute(f"COPY t TO '{path}' (FORMAT parquet)")
+                con.close()
+            p = run_bts("head", path, ok=False)
+            assert p.returncode == 1 and b"u64 > i64::MAX" in p.stderr and str(big).encode() in p.stderr, p.stderr
+            # Other columns, and the rows before the big value, still load.
+            assert bts_csv(path, "--cols", "k") == "k\n1\n2\n3\n"
+            assert bts_csv(path, "-n", 2) == "k,u\n1,1\n2,\n"
+            p = run_bts("groupby", path, "--by", "k", "--col", "u", "--ops", "sum", ok=False)
+            assert p.returncode == 1 and b"u64 > i64::MAX" in p.stderr, p.stderr
+
+
+@test
+def csv_bool_columns(ctx):
+    p = ctx.tmp / "bools.csv"
+    p.write_bytes(b"k,flag,mixed,word\n1,true,true,truthy\n2,FALSE,1,x\n3,,0,y\n4,True,NA,z\n")
+    assert info_types(p) == {"k": "i64", "flag": "bool", "mixed": "str", "word": "str"}
+    assert bts_csv(p) == "k,flag,mixed,word\n1,true,true,truthy\n2,false,1,x\n3,,0,y\n4,true,,z\n"
+    # A bool key column groups (false, true, then the null group).
+    out = run_bts("groupby", p, "--by", "flag", "--col", "k", "--ops", "sum,count", "--format", "csv").stdout
+    assert out == b"flag,k_sum,k_count\nfalse,2,1\ntrue,5,2\n,3,1\n", out
+    # Parquet bool -> CSV -> bts reproduces the same text.
+    tbl = make_types_table(500)
+    src = ctx.tmp / "bools.parquet"
+    pq.write_table(tbl.select(["b", "b_dense", "i8"]), src)
+    first = bts_csv(src, "-n", 1000)
+    mid = ctx.tmp / "bools_rt.csv"
+    mid.write_text(first)
+    assert bts_csv(mid, "-n", 1000) == first
 
 
 # --- CSV ----------------------------------------------------------------------------------------

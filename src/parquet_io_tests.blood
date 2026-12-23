@@ -169,18 +169,113 @@ test "parquet unsupported types fail clearly but other columns load" {
             BtsError.Unsupported { msg } => msg,
             _ => ?,
         }
-        assert msg.contains("flag")
-        assert msg.contains("BOOLEAN")
-        let dec = try { let _ = load("unsupported_types.parquet", ParquetOptions { columns: ["dec"] })?; "" } catch {
-            e => e.message(),
-        }
-        assert dec.contains("DECIMAL")
-        let u64m = try { let _ = load("unsupported_types.parquet", ParquetOptions { columns: ["u64"] })?; "" } catch {
-            e => e.message(),
-        }
-        assert u64m.contains("UINT64")
-        let ok = load("unsupported_types.parquet", ParquetOptions { columns: ["ok"] })?
+        assert msg.contains("dec")
+        assert msg.contains("DECIMAL")
+        let ok = load("unsupported_types.parquet", ParquetOptions { columns: ["ok", "flag", "u64"] })?
         assert ok.num_rows() == 2
+        assert ok.col("flag")?.data == .Bool { v: [true, false] }
+        assert ok.col("u64")?.data == .Int64 { v: [1, 2] }
+    }
+}
+
+/// Assert the `tests/make_fixtures.py` `write_type_fixtures` table (100 rows).
+priv fn check_types(t: Table) needs { std.test.Asserts } fails { BtsError } {
+    std.test.assert_eq("rows", t.num_rows(), 100)
+    let b = t.col("b")?
+    let breq = t.col("b_req")?
+    assert b.col_type() == .Bool
+    assert breq.validity.is_none()
+    if b.data is .Bool { v } {
+        if breq.data is .Bool { v: rv } {
+            for i in 0..100u64 {
+                std.test.assert_eq("b null", b.is_null(i), i % 7 == 3)
+                std.test.assert_eq("b", v[i], i % 7 != 3 && i % 3 == 0)
+                std.test.assert_eq("b_req", rv[i], i % 2 == 1)
+            }
+        }
+    } else {
+        std.test.fail_msg("b is not Bool")
+    }
+    let names: [str; 6] = ["i8", "i16", "i32", "u8", "u16", "u32"]
+    for name in names {
+        let c = t.col(name)?
+        std.test.assert_eq("int type", c.col_type().label(), "i64")
+        if c.data is .Int64 { v } {
+            for i in 0..100u64 {
+                let k: i64 = i.to_i64()
+                let want: i64 = if name == "i8" { (k * 37) % 256 - 128 }
+                    else if name == "i16" { (k * 977) % 65536 - 32768 }
+                    else if name == "i32" { k * 21_474_836 - 2_147_483_648 }
+                    else if name == "u8" { (k * 37) % 256 }
+                    else if name == "u16" { (k * 977) % 65536 }
+                    else { (k * 42_949_672) % 4_294_967_296 }
+                let null: bool = name == "i32" && i % 5 == 0
+                std.test.assert_eq(name, c.is_null(i), null)
+                if !null {
+                    std.test.assert_eq(name, v[i], want)
+                }
+            }
+        }
+    }
+    let u64c = t.col("u64")?
+    if u64c.data is .Int64 { v } {
+        for i in 0..100u64 {
+            std.test.assert_eq("u64 null", u64c.is_null(i), i % 9 == 4)
+            if i % 9 != 4 {
+                std.test.assert_eq("u64", v[i], i.to_i64() * 92_233_720_368_547_758)
+            }
+        }
+    } else {
+        std.test.fail_msg("u64 is not Int64")
+    }
+    if t.col("f32")?.data is .Float64 { v } {
+        for i in 0..100u64 {
+            std.test.assert_eq("f32", v[i], i.to_f64() * 0.5 - 10.0)
+        }
+    }
+    let d = t.col("d")?
+    assert d.col_type() == .Timestamp { unit: .S }
+    if d.data is .Timestamp { v, .. } {
+        for i in 0..100u64 {
+            std.test.assert_eq("d null", d.is_null(i), i % 6 == 2)
+            if i % 6 != 2 {
+                std.test.assert_eq("d", v[i], (i.to_i64() * 400 - 20_000) * 86400)
+            }
+        }
+    }
+}
+
+test "parquet bool plain v1 and every integer width" {
+    provide { std.sys.Host } {
+        check_types(load("types_v1.parquet", ParquetOptions {})?)?
+    }
+}
+
+test "parquet bool rle v2 pages with snappy" {
+    provide { std.sys.Host } {
+        check_types(load("types_v2_rle.parquet", ParquetOptions {})?)?
+    }
+}
+
+test "parquet uint64 above i64 max fails but in range rows load" {
+    provide { std.sys.Host } {
+        let msg = try { let _ = load("u64_overflow.parquet", ParquetOptions {})?; "" } catch {
+            BtsError.Unsupported { msg } => msg,
+            _ => ?,
+        }
+        assert msg.contains("u64 > i64::MAX")
+        assert msg.contains("'u'")
+        assert msg.contains("9223372036854775808")
+        // The first three rows (1, null, i64::MAX) fit.
+        let t = load("u64_overflow.parquet", ParquetOptions { max_rows: .Some(3) })?
+        let u = t.col("u")?
+        assert u.is_null(1)
+        if u.data is .Int64 { v } {
+            assert v[0] == 1
+            assert v[2] == std.i64.MAX
+        }
+        let ok = load("u64_overflow.parquet", ParquetOptions { columns: ["ok"] })?
+        assert ok.num_rows() == 5
     }
 }
 
@@ -250,8 +345,10 @@ test "parquet info summarizes metadata without reading pages" {
         assert info.columns[3].codecs == "SNAPPY"
         let u = fixture("unsupported_types.parquet")?
         let ui = parquet_info(u.view_of(), "u")?
-        assert ui.columns[1].bts_type.is_none()
-        assert ui.columns[1].why_unsupported.contains("BOOLEAN")
+        assert ui.columns[1].bts_type == .Some(.Bool)
+        assert ui.columns[2].bts_type.is_none()
+        assert ui.columns[2].why_unsupported.contains("DECIMAL")
+        assert ui.columns[3].bts_type == .Some(.Int64)
     }
 }
 

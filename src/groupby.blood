@@ -153,7 +153,7 @@ pub fn group_by(t: Table, opts: GroupByOptions) -> Table fails { BtsError } {
             accumulate_i64(mut acc, gr.gids, v, vc.validity)
             true
         },
-        .Timestamp { .. } | .Utf8 { .. } => fail BtsError.Unsupported { msg: "value column '${vc.name}' is ${vc.col_type().label()}; it must be numeric (f64 or i64)" },
+        .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "value column '${vc.name}' is ${vc.col_type().label()}; it must be numeric (f64 or i64)" },
     }
     if is_int && acc.overflow && opts.ops.contains(.Sum) {
         fail BtsError.Invalid { msg: "integer overflow in sum of '${opts.col}'; cast it to f64 first" }

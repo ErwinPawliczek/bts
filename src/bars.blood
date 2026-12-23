@@ -63,7 +63,7 @@ pub fn parse_every(s: str, t: ColType) -> i64 fails { BtsError } {
     }
     let tick_ns: i64 = match t {
         .Timestamp { unit } => 1_000_000_000 / unit.per_second(),
-        .Int64 | .Float64 | .Utf8 => fail BtsError.Usage { msg: "--every '$s' has a unit but the time column is a plain i64; give the width as an integer in the column's own units" },
+        .Int64 | .Float64 | .Utf8 | .Bool => fail BtsError.Usage { msg: "--every '$s' has a unit but the time column is a plain i64; give the width as an integer in the column's own units" },
     }
     let total: i64 = std.i64.checked_mul(n, unit_ns) catch {
         _ => fail BtsError.Usage { msg: "--every width '$s' is too large" },
@@ -86,7 +86,7 @@ pub fn numeric_as_f64(c: Column) -> Vec<f64> fails { BtsError } {
     let out: Vec<f64> = match c.data {
         .Float64 { v } => v.clone(),
         .Int64 { v } => [x.to_f64() for x in v],
-        .Timestamp { .. } | .Utf8 { .. } => fail BtsError.Unsupported { msg: "column '${c.name}' is ${c.col_type().label()}; it must be numeric (f64 or i64)" },
+        .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "column '${c.name}' is ${c.col_type().label()}; it must be numeric (f64 or i64)" },
     }
     if c.validity is .Some(bm) {
         for i in 0..out.len() {
@@ -311,7 +311,7 @@ pub fn bars(move t: Table, opts: BarsOptions) -> Table fails { BtsError } {
                 kind = .Float
                 vf = numeric_as_f64(vc)?
             },
-            .Timestamp { .. } | .Utf8 { .. } => fail BtsError.Unsupported { msg: "volume column '${vc.name}' is ${vc.col_type().label()}; it must be numeric (f64 or i64)" },
+            .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "volume column '${vc.name}' is ${vc.col_type().label()}; it must be numeric (f64 or i64)" },
         }
     }
     let tc = t.col(opts.ts)?
@@ -324,7 +324,7 @@ pub fn bars(move t: Table, opts: BarsOptions) -> Table fails { BtsError } {
     }
     let bucket_col: Column = match ts_type {
         .Timestamp { unit } => Column.from_timestamps("bucket", st.o_bucket.clone(), unit),
-        .Int64 | .Float64 | .Utf8 => Column.from_i64("bucket", st.o_bucket.clone()),
+        .Int64 | .Float64 | .Utf8 | .Bool => Column.from_i64("bucket", st.o_bucket.clone()),
     }
     let cols: Vec<Column> = [bucket_col]
     if grouping is .Some(gr) {

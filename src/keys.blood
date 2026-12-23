@@ -1,4 +1,4 @@
-/// `KeyIndex`: open-addressing hash interning of `Int64`, `Timestamp`, or `Utf8` key columns into
+/// `KeyIndex`: open-addressing hash interning of `Int64`, `Timestamp`, `Bool`, or `Utf8` key columns into
 /// dense group ids (`u32`), shared by `asof --by`, `bars --by`, `rolling --by`, and `groupby`.
 ///
 /// - String keys are hashed and compared as slices of `StringCol.bytes`: no per-row allocation.
@@ -50,14 +50,17 @@ priv fn hash_bytes(b: [u8]) -> u64 {
 pub enum KeyKind {
     Int,
     Str,
+    /// `Bool` keys (interned as `0`/`1`; never equal to `Int` keys).
+    Bool,
 }
 
-/// Key kind of a column usable as a grouping key (`Int64`, `Timestamp`, `Utf8`).
+/// Key kind of a column usable as a grouping key (`Int64`, `Timestamp`, `Utf8`, `Bool`).
 pub fn key_kind(c: Column) -> KeyKind fails { BtsError } {
     match c.data {
         .Int64 { .. } | .Timestamp { .. } => .Int,
         .Utf8 { .. } => .Str,
-        .Float64 { .. } => fail BtsError.Unsupported { msg: "key column '${c.name}' is f64; keys must be i64, timestamp, or str" },
+        .Bool { .. } => .Bool,
+        .Float64 { .. } => fail BtsError.Unsupported { msg: "key column '${c.name}' is f64; keys must be i64, timestamp, str, or bool" },
     }
 }
 
@@ -151,9 +154,15 @@ pub fn KeyIndex.build(key: Column, null_group: bool) -> Grouping fails { BtsErro
         .Int64 { v } => intern_ints(mut ix, v, key.validity, null_group, mut gids),
         .Timestamp { v, .. } => intern_ints(mut ix, v, key.validity, null_group, mut gids),
         .Utf8 { s } => intern_strs(mut ix, s, key.validity, null_group, mut gids),
+        .Bool { v } => intern_ints(mut ix, bools_as_i64(v), key.validity, null_group, mut gids),
         .Float64 { .. } => {},
     }
     Grouping { index: move ix, gids: move gids }
+}
+
+/// `false` -> 0, `true` -> 1 (so bool keys reuse the integer interning path).
+priv fn bools_as_i64(v: [bool]) -> Vec<i64> {
+    [if b { 1i64 } else { 0i64 } for b in v]
 }
 
 priv fn intern_ints(mut ix: KeyIndex, v: [i64], validity: Option<NullBitmap>, null_group: bool, mut gids: Vec<u32>) {
@@ -241,6 +250,7 @@ pub fn KeyIndex.probe(ix: KeyIndex, build: Column, probe: Column) -> Vec<u32> fa
                 probe_strs(ix, bs, s, probe.validity, mut out)
             }
         },
+        .Bool { v } => probe_ints(ix, bools_as_i64(v), probe.validity, mut out),
         .Float64 { .. } => {},
     }
     out
@@ -310,8 +320,8 @@ pub fn KeyIndex.sorted_groups(ix: KeyIndex, build: Column) -> Vec<u32> {
             let reps = ix.reps
             order.sort_by { a, b => std.slice.cmp(s.get(reps[a.to_u64()]), s.get(reps[b.to_u64()])) }
         },
-        .Int64 { .. } | .Timestamp { .. } | .Float64 { .. } => {
-            // O(groups) radix argsort; distinct keys, so stability is moot.
+        .Int64 { .. } | .Timestamp { .. } | .Bool { .. } | .Float64 { .. } => {
+            // O(groups) radix argsort (`false` < `true` for bool keys); distinct keys, so stability is moot.
             for g in sort_permutation(ix.ints, .None) {
                 if g.to_u32() != ix.null_group {
                     order.push(g.to_u32())

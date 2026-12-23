@@ -10,6 +10,11 @@ priv fn strings(vals: [str]) -> StringCol {
     s
 }
 
+/// A `Bool` column without nulls (test convenience).
+priv fn bool_col(name: str, v: [bool]) -> Column {
+    Column { name: name.clone(), data: .Bool { v: v.to_vec() }, validity: .None }
+}
+
 priv fn csv_text(t: Table) -> str {
     let out = std.bytes.Bytes.new()
     write_csv(t, CsvWriteOptions.default(), mut out)
@@ -136,6 +141,23 @@ test "key index sorts string keys bytewise" {
     let gr = KeyIndex.build(c, true)?
     let kc = gr.index.key_column(c, gr.index.sorted_groups(c), "s")
     assert csv_text(Table.from_columns([kc])?) == "s\n\"\"\nB\na\nab\nb\n"
+}
+
+test "bool keys group with nulls last and never match int keys" {
+    let c = bool_col("k", [true, false, true, false]).with_validity(NullBitmap.from_flags([true, true, true, false]))?
+    let gr = KeyIndex.build(c, true)?
+    assert gr.gids == [0, 1, 0, 2]
+    let kc = gr.index.key_column(c, gr.index.sorted_groups(c), "k")
+    assert csv_text(Table.from_columns([kc])?) == "k\nfalse\ntrue\n\n"
+    let p = bool_col("k", [false, true])
+    assert gr.index.probe(c, p)? == [1, 0]
+    let ik = Column.from_i64("k", [0, 1])
+    assert (try gr.index.probe(c, ik)).is_err()
+    let t = Table.from_columns([c.clone(), Column.from_i64("x", [1, 2, 3, 4])])?
+    let g = group_by(t, GroupByOptions { by: "k", col: "x", ops: [.Sum, .Count] })?
+    assert csv_text(g) == "k,x_sum,x_count\nfalse,2,1\ntrue,4,2\n,4,1\n"
+    let bad = Table.from_columns([Column.from_i64("k", [1]), bool_col("x", [true])])?
+    assert (try group_by(bad, GroupByOptions { by: "k", col: "x", ops: [.Sum] })).is_err()
 }
 
 test "f64 key columns are rejected" {

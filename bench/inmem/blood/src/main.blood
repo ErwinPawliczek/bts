@@ -80,6 +80,11 @@ priv fn hash_table(t: bts.Table) -> u64 {
                     h = fnv(h, if c.is_null(i) { NULL_MARK } else { v[i].to_bits() })
                 }
             },
+            .Bool { v } => {
+                for i in 0..n {
+                    h = fnv(h, if c.is_null(i) { NULL_MARK } else if v[i] { 1 } else { 0 })
+                }
+            },
             .Utf8 { .. } => {
                 h = fnv(h, NULL_MARK)
             },

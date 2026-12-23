@@ -2,10 +2,11 @@
 // (https://github.com/anomalyco/blood, commit b834134).
 // Copyright (c) 2026 Anomaly. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
 // Local changes: replaced the sum/stats/filter query engine with a column materializer that
-// decodes PLAIN, dictionary, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY and
-// BYTE_STREAM_SPLIT pages straight into typed `bts` vectors plus a validity bitmap.
+// decodes PLAIN, dictionary, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY,
+// BYTE_STREAM_SPLIT and (BOOLEAN) RLE pages straight into typed `bts` vectors plus a validity
+// bitmap.
 /// Column materialization: walks a column chunk's pages and appends decoded values to typed
-/// output vectors (`Vec<i64>`, `Vec<f64>`, `bts.StringCol`) and a `bts.ValidityBuilder`.
+/// output vectors (`Vec<i64>`, `Vec<f64>`, `bts.StringCol`, `Vec<bool>`) and a `bts.ValidityBuilder`.
 namespace bts.pq
 
 /// Read and validate `FileMetaData` from an in-memory Parquet file.
@@ -37,6 +38,8 @@ pub enum Target {
     F64
     /// Byte arrays as UTF-8 strings.
     Str
+    /// BOOLEAN values (PLAIN bit-packed LSB-first, or RLE with bit width 1).
+    Bool
 }
 
 /// Typed output accumulated across pages and row groups for one column.
@@ -44,6 +47,7 @@ pub struct ColumnSink {
     pub ints: Vec<i64>,
     pub floats: Vec<f64>,
     pub strs: bts.StringCol,
+    pub bools: Vec<bool>,
     pub valid: bts.ValidityBuilder,
 }
 
@@ -53,6 +57,7 @@ pub fn ColumnSink.new(target: Target, rows: u64, str_bytes: u64) -> ColumnSink {
         ints: if target is .I64 { .. } { Vec.with_capacity(rows) } else { Vec.new() },
         floats: if target == .F64 { Vec.with_capacity(rows) } else { Vec.new() },
         strs: if target == .Str { bts.StringCol.with_capacity(rows, str_bytes) } else { bts.StringCol.new() },
+        bools: if target == .Bool { Vec.with_capacity(rows) } else { Vec.new() },
         valid: bts.ValidityBuilder.new(rows),
     }
 }
@@ -62,6 +67,7 @@ priv struct Dict {
     priv ints: Vec<i64>,
     priv floats: Vec<f64>,
     priv strs: bts.StringCol,
+    priv bools: Vec<bool>,
     priv len: u64,
     priv present: bool,
 }
@@ -78,6 +84,7 @@ pub struct Scratch {
     priv tmp_ints: Vec<i64>,
     priv tmp_floats: Vec<f64>,
     priv tmp_strs: bts.StringCol,
+    priv tmp_bools: Vec<bool>,
     priv dict: Dict,
     priv zstd: std.compress.zstd.DecompressScratch,
 }
@@ -94,7 +101,8 @@ pub fn Scratch.new() -> Scratch {
         tmp_ints: Vec.new(),
         tmp_floats: Vec.new(),
         tmp_strs: bts.StringCol.new(),
-        dict: Dict { ints: Vec.new(), floats: Vec.new(), strs: bts.StringCol.new(), len: 0, present: false },
+        tmp_bools: Vec.new(),
+        dict: Dict { ints: Vec.new(), floats: Vec.new(), strs: bts.StringCol.new(), bools: Vec.new(), len: 0, present: false },
         zstd: std.compress.zstd.DecompressScratch.new(),
     }
 }
@@ -167,7 +175,7 @@ pub fn materialize_chunk(
         }
         if pp.all_valid {
             decode_values(pp.encoding, pt, target, vals, pp.num_values, sc.dict,
-                mut out.ints, mut out.floats, mut out.strs,
+                mut out.ints, mut out.floats, mut out.strs, mut out.bools,
                 mut sc.codes, mut sc.lens, mut sc.lens2, mut sc.prev)?
             out.valid.push_valid_run(pp.num_values)
         } else {
@@ -175,10 +183,11 @@ pub fn materialize_chunk(
             sc.tmp_floats.clear()
             sc.tmp_strs.bytes.clear()
             sc.tmp_strs.offsets.truncate(1)
+            sc.tmp_bools.clear()
             decode_values(pp.encoding, pt, target, vals, pp.non_null, sc.dict,
-                mut sc.tmp_ints, mut sc.tmp_floats, mut sc.tmp_strs,
+                mut sc.tmp_ints, mut sc.tmp_floats, mut sc.tmp_strs, mut sc.tmp_bools,
                 mut sc.codes, mut sc.lens, mut sc.lens2, mut sc.prev)?
-            scatter_with_nulls(target, pp.num_values, sc.def_bits, sc.tmp_ints, sc.tmp_floats, sc.tmp_strs, mut out)
+            scatter_with_nulls(target, pp.num_values, sc.def_bits, sc.tmp_ints, sc.tmp_floats, sc.tmp_strs, sc.tmp_bools, mut out)
         }
         rows += pp.num_values
     }
@@ -192,6 +201,7 @@ priv fn scatter_with_nulls(
     ints: [i64],
     floats: [f64],
     strs: bts.StringCol,
+    bools: [bool],
     mut out: ColumnSink,
 ) {
     let k: u64 = 0
@@ -202,6 +212,7 @@ priv fn scatter_with_nulls(
                 .I64 { .. } => out.ints.push(ints[k]),
                 .F64 => out.floats.push(floats[k]),
                 .Str => out.strs.push(strs.get(k)),
+                .Bool => out.bools.push(bools[k]),
             }
             k += 1
             out.valid.push_valid_run(1)
@@ -210,6 +221,7 @@ priv fn scatter_with_nulls(
                 .I64 { .. } => out.ints.push(0),
                 .F64 => out.floats.push(0.0),
                 .Str => out.strs.push_empty(),
+                .Bool => out.bools.push(false),
             }
             out.valid.push_null_run(1)
         }
@@ -242,6 +254,7 @@ priv fn decode_plain(
     mut ints: Vec<i64>,
     mut floats: Vec<f64>,
     mut strs: bts.StringCol,
+    mut bools: Vec<bool>,
 ) -> u64 fails { Error } {
     match target {
         .I64 { unsigned32, scale } => {
@@ -309,6 +322,21 @@ priv fn decode_plain(
             }
             pos
         },
+        .Bool => {
+            if pt != .Boolean {
+                fail .UnsupportedType { code: physical_type_code(pt) }
+            }
+            // One bit per value, LSB-first within each byte.
+            let nbytes: u64 = (count + 7) / 8
+            if nbytes > src.len() {
+                fail .Truncated
+            }
+            bools.reserve(count)
+            for i in 0..count {
+                bools.push(((src[i >> 3] >> (i & 7).to_u8()) & 1u8) != 0u8)
+            }
+            nbytes
+        },
     }
 }
 
@@ -348,7 +376,7 @@ priv fn decode_byte_stream_split(
                     ints.push(bits.to_i64())
                 }
             },
-            .Str => fail .UnsupportedEncoding { code: 9 },
+            .Str | .Bool => fail .UnsupportedEncoding { code: 9 },
         }
     }
     if target is .I64 { unsigned32, scale } {
@@ -367,6 +395,7 @@ priv fn decode_values(
     mut ints: Vec<i64>,
     mut floats: Vec<f64>,
     mut strs: bts.StringCol,
+    mut bools: Vec<bool>,
     mut codes: Vec<u32>,
     mut lens: Vec<i64>,
     mut lens2: Vec<i64>,
@@ -376,7 +405,22 @@ priv fn decode_values(
         return
     }
     if enc == .Plain {
-        let _ = decode_plain(pt, target, src, count, mut ints, mut floats, mut strs)?
+        let _ = decode_plain(pt, target, src, count, mut ints, mut floats, mut strs, mut bools)?
+    } else if enc == .Rle && target == .Bool {
+        // BOOLEAN RLE data: a 4-byte little-endian length, then an RLE/bit-packed hybrid run of
+        // bit width 1.
+        if src.len() < 4 {
+            fail .Truncated
+        }
+        let len: u64 = std.bytes.load_u32_le(src, 0).to_u64()
+        if len > src.len() - 4 {
+            fail .Truncated
+        }
+        let _ = decode_rle_u32(src[4..4 + len], 1, count, mut codes)?
+        bools.reserve(count)
+        for c in codes {
+            bools.push(c != 0u32)
+        }
     } else if enc == .RleDictionary || enc == .PlainDictionary {
         if !dict.present {
             fail .InvalidDictionary
@@ -406,6 +450,11 @@ priv fn decode_values(
             .Str => {
                 for c in codes {
                     strs.push(dict.strs.get(c.to_u64()))
+                }
+            },
+            .Bool => {
+                for c in codes {
+                    bools.push(dict.bools[c.to_u64()])
                 }
             },
         }
@@ -500,15 +549,16 @@ priv fn load_dictionary_page(
     sc.dict.floats.clear()
     sc.dict.strs.bytes.clear()
     sc.dict.strs.offsets.truncate(1)
+    sc.dict.bools.clear()
     if codec == .Uncompressed {
         if body.len() != uncomp {
             fail .InvalidDictionary
         }
-        let _ = decode_plain(pt, target, body, cnt, mut sc.dict.ints, mut sc.dict.floats, mut sc.dict.strs)?
+        let _ = decode_plain(pt, target, body, cnt, mut sc.dict.ints, mut sc.dict.floats, mut sc.dict.strs, mut sc.dict.bools)?
     } else {
         decompress_page_into(codec, body, uncomp, mut sc.zstd, mut sc.dict_buf)?
         let payload: [u8] = sc.dict_buf.view_of()
-        let _ = decode_plain(pt, target, payload, cnt, mut sc.dict.ints, mut sc.dict.floats, mut sc.dict.strs)?
+        let _ = decode_plain(pt, target, payload, cnt, mut sc.dict.ints, mut sc.dict.floats, mut sc.dict.strs, mut sc.dict.bools)?
     }
     sc.dict.len = cnt
     sc.dict.present = true

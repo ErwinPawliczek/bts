@@ -63,15 +63,17 @@ pub enum ColType {
     Float64,
     Timestamp { unit: TimeUnit },
     Utf8,
+    Bool,
 }
 
-/// Display label: `i64`, `f64`, `timestamp[us]`, `str`.
+/// Display label: `i64`, `f64`, `timestamp[us]`, `str`, `bool`.
 pub fn ColType.label(t: ColType) -> str {
     match t {
         .Int64 => "i64",
         .Float64 => "f64",
         .Timestamp { unit } => "timestamp[${unit.label()}]",
         .Utf8 => "str",
+        .Bool => "bool",
     }
 }
 
@@ -79,7 +81,7 @@ pub fn ColType.label(t: ColType) -> str {
 pub fn ColType.is_numeric(t: ColType) -> bool {
     match t {
         .Int64 | .Float64 => true,
-        .Timestamp { .. } | .Utf8 => false,
+        .Timestamp { .. } | .Utf8 | .Bool => false,
     }
 }
 
@@ -259,6 +261,8 @@ pub enum ColumnData {
     Float64 { v: Vec<f64> }
     Timestamp { v: Vec<i64>, unit: TimeUnit }
     Utf8 { s: StringCol }
+    /// One `bool` per row (null slots hold `false`).
+    Bool { v: Vec<bool> }
 }
 
 /// A named column with optional validity (`.None` = no nulls).
@@ -309,6 +313,7 @@ pub fn Column.len(c: Column) -> u64 {
         .Float64 { v } => v.len(),
         .Timestamp { v, .. } => v.len(),
         .Utf8 { s } => s.len(),
+        .Bool { v } => v.len(),
     }
 }
 
@@ -319,6 +324,7 @@ pub fn Column.col_type(c: Column) -> ColType {
         .Float64 { .. } => .Float64,
         .Timestamp { unit, .. } => .Timestamp { unit: unit },
         .Utf8 { .. } => .Utf8,
+        .Bool { .. } => .Bool,
     }
 }
 
@@ -348,7 +354,7 @@ pub fn Column.is_sorted(c: Column) -> bool {
     match c.data {
         .Int64 { v } => i64_sorted(v),
         .Timestamp { v, .. } => i64_sorted(v),
-        .Float64 { .. } | .Utf8 { .. } => false,
+        .Float64 { .. } | .Utf8 { .. } | .Bool { .. } => false,
     }
 }
 
@@ -384,6 +390,7 @@ pub fn Column.slice(c: Column, start: u64, len: u64) -> Column {
             }
             .Utf8 { s: move out }
         },
+        .Bool { v } => .Bool { v: v.view_of()[a..b].to_vec() },
     }
     let validity: Option<NullBitmap> = match c.validity {
         .Some(bm) => {

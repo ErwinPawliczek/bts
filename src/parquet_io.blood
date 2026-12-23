@@ -2,14 +2,17 @@
 /// requested columns into pre-sized typed vectors.
 ///
 /// Type mapping (anything else fails with a descriptive `BtsError.Unsupported`):
+/// - `BOOLEAN` -> `Bool` (PLAIN bit-packed or RLE values).
 /// - `INT32` (plain/INT_8/16/32 or signed INTEGER) -> `Int64`; unsigned (UINT_8/16/32) -> `Int64`
 ///   via `u32`; `DATE` -> `Timestamp[s]` (days * 86400).
 /// - `INT64` (plain/INT_64/signed INTEGER) -> `Int64`; `TIMESTAMP(ms|us|ns)`,
 ///   `TIMESTAMP_MILLIS`, `TIMESTAMP_MICROS` -> `Timestamp` with that unit.
+/// - `UINT64` (`INTEGER(64, unsigned)` / `UINT_64`) -> `Int64` when every non-null value is at
+///   most `i64::MAX`; a larger value fails with `BtsError.Unsupported` (never wraps negative).
 /// - `FLOAT`, `DOUBLE` -> `Float64`.
 /// - `BYTE_ARRAY` (plain, STRING/UTF8, ENUM, JSON) -> `Utf8`.
-/// - Rejected: `BOOLEAN`, `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL`, `TIME`, `UINT64`, `BSON`,
-///   nested and `REPEATED` columns.
+/// - Rejected: `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL`, `TIME`, `BSON`, nested and `REPEATED`
+///   columns.
 namespace bts
 
 /// How to read a Parquet file.
@@ -25,6 +28,8 @@ pub struct ParquetOptions {
 priv struct Plan {
     priv ty: ColType,
     priv target: bts.pq.Target,
+    /// UINT64 stored as INT64 bits: every non-null value must be `<= i64::MAX` (bit 63 clear).
+    priv check_u64: bool = false,
 }
 
 priv fn unsupported(leaf: bts.pq.LeafColumn, what: str) -> BtsError {
@@ -75,10 +80,8 @@ priv fn plan_for(leaf: bts.pq.LeafColumn) -> Plan fails { BtsError } {
             if ct == 10 {
                 return Plan { ty: .Timestamp { unit: .Us }, target: .I64 { unsigned32: false, scale: 1 } }
             }
-            if (lg is .Integer { signed, .. } && !signed) || ct == 14 {
-                fail unsupported(leaf, "UINT64 values may not fit in Int64")
-            }
-            Plan { ty: .Int64, target: .I64 { unsigned32: false, scale: 1 } }
+            let unsigned: bool = (lg is .Integer { signed, .. } && !signed) || ct == 14
+            Plan { ty: .Int64, target: .I64 { unsigned32: false, scale: 1 }, check_u64: unsigned }
         },
         .Float | .Double => Plan { ty: .Float64, target: .F64 },
         .ByteArray => {
@@ -88,7 +91,7 @@ priv fn plan_for(leaf: bts.pq.LeafColumn) -> Plan fails { BtsError } {
             }
             Plan { ty: .Utf8, target: .Str }
         },
-        .Boolean => fail unsupported(leaf, "BOOLEAN columns are not supported yet"),
+        .Boolean => Plan { ty: .Bool, target: .Bool },
         .Int96 => fail unsupported(leaf, "INT96 (legacy timestamp) is not supported; rewrite the file with INT64 timestamps"),
         .FixedLenByteArray => fail unsupported(leaf, "FIXED_LEN_BYTE_ARRAY (${lg.label()}) is not supported"),
     }
@@ -193,6 +196,9 @@ pub fn decode_parquet(file: [u8], path: str, opts: ParquetOptions) -> Table fail
             }
         }
         let col: Column = finish_sink(move sink, meta.leaves[ci].name, plan.ty)
+        if plan.check_u64 {
+            check_u64_fits(col, want_rows)?
+        }
         if col.len() != covered {
             fail BtsError.Parquet { path: path.clone(), msg: "column '${col.name}' decoded ${col.len()} rows, expected $covered" }
         }
@@ -202,6 +208,23 @@ pub fn decode_parquet(file: [u8], path: str, opts: ParquetOptions) -> Table fail
         return t.head(want_rows)
     }
     t
+}
+
+/// Fail when one of the first `rows` rows of an `Int64` column decoded from UINT64 holds a
+/// non-null value above `i64::MAX` (its INT64 bits read as negative).
+priv fn check_u64_fits(c: Column, rows: u64) fails { BtsError } {
+    if c.data is .Int64 { v } {
+        let has_nulls: bool = c.validity.is_some()
+        let n: u64 = if rows < v.len() { rows } else { v.len() }
+        for i in 0..n {
+            if v[i] < 0 && !(has_nulls && c.is_null(i)) {
+                let big: u64 = v[i].to_u64()
+                fail BtsError.Unsupported {
+                    msg: "column '${c.name}': UINT64 value $big at row $i does not fit in i64 (u64 > i64::MAX = 9223372036854775807)",
+                }
+            }
+        }
+    }
 }
 
 /// Sum of the uncompressed sizes of a column's chunks (a capacity hint for string bytes).
@@ -217,12 +240,13 @@ priv fn string_bytes_hint(meta: bts.pq.FileMetaData, ci: u64, n_rgs: u64) -> u64
 }
 
 priv fn finish_sink(move sink: bts.pq.ColumnSink, name: str, ty: ColType) -> Column {
-    let bts.pq.ColumnSink { ints, floats, strs, valid } = move sink
+    let bts.pq.ColumnSink { ints, floats, strs, bools, valid } = move sink
     let data: ColumnData = match ty {
         .Int64 => .Int64 { v: move ints },
         .Float64 => .Float64 { v: move floats },
         .Timestamp { unit } => .Timestamp { v: move ints, unit: unit },
         .Utf8 => .Utf8 { s: move strs },
+        .Bool => .Bool { v: move bools },
     }
     Column { name: name.clone(), data: move data, validity: valid.finish() }
 }

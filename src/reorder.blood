@@ -8,7 +8,7 @@ pub fn time_values(c: Column) -> view Vec<i64> from { c } fails { BtsError } {
     match c.data {
         .Timestamp { v, .. } => v,
         .Int64 { v } => v,
-        .Float64 { .. } | .Utf8 { .. } => fail BtsError.Unsupported { msg: "time column '${c.name}' is ${c.col_type().label()}; it must be a timestamp or i64 (for CSV, timestamp columns are parsed automatically)" },
+        .Float64 { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "time column '${c.name}' is ${c.col_type().label()}; it must be a timestamp or i64 (for CSV, timestamp columns are parsed automatically)" },
     }
 }
 
@@ -185,6 +185,7 @@ pub fn Column.take(c: Column, rows: [u64]) -> Column {
             }
             .Utf8 { s: move out }
         },
+        .Bool { v } => .Bool { v: [v[r] for r in rows] },
     }
     let validity: Option<NullBitmap> = match c.validity {
         .Some(bm) => {
@@ -229,6 +230,7 @@ pub fn Column.take_or_null(c: Column, rows: [i64]) -> Column {
             }
             .Utf8 { s: move out }
         },
+        .Bool { v } => .Bool { v: [if r < 0 { false } else { v[r.to_u64()] } for r in rows] },
     }
     Column { name: c.name.clone(), data: move data, validity: vb.finish() }
 }
