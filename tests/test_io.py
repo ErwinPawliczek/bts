@@ -33,7 +33,21 @@ import pyarrow.parquet as pq
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BTS = ROOT / "bts"
-BLOOD = ROOT / ".toolchain" / "bin" / "blood"
+
+
+def find_blood():
+    """The Blood compiler: $BLOOD, else the pinned ./.toolchain/bin/blood, else `blood` on PATH."""
+    env = os.environ.get("BLOOD")
+    if env:
+        return pathlib.Path(env)
+    local = ROOT / ".toolchain" / "bin" / "blood"
+    if local.exists():
+        return local
+    found = shutil.which("blood")
+    return pathlib.Path(found) if found else None
+
+
+BLOOD = find_blood()
 
 N_ROWS = 5000
 STRINGS = [
@@ -623,11 +637,15 @@ def csv_output_reads_back_in_pyarrow(ctx):
 
 def ensure_built(no_build):
     srcs = list((ROOT / "src").rglob("*.blood")) + [ROOT / "package.blood"]
+    srcs += [p for p in [ROOT / "workspace.blood"] if p.exists()]
     newest = max(p.stat().st_mtime for p in srcs)
     if BTS.exists() and (no_build or BTS.stat().st_mtime >= newest):
         return
-    print("building bts (release)...", flush=True)
-    subprocess.run([str(BLOOD), "build", "--release", "-o", "bts"], cwd=ROOT, check=True)
+    if BLOOD is None:
+        sys.exit("bts needs building but no Blood compiler was found: set BLOOD=/path/to/blood, "
+                 "put `blood` on PATH, or install it as ./.toolchain/bin/blood")
+    print(f"building bts (release) with {BLOOD}...", flush=True)
+    subprocess.run([str(BLOOD), "build", "bts.main", "--release", "-o", "bts"], cwd=ROOT, check=True)
 
 
 def main():

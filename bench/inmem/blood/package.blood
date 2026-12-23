@@ -1,0 +1,7 @@
+Package {
+    name: "bts_inmem"
+    entry: "bts_inmem.main"
+    deps: [
+        Dep { name: "bts", source: .Path { path: "../../.." } }
+    ]
+}

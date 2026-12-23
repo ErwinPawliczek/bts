@@ -1,0 +1,215 @@
+/// In-memory kernel benchmark of `bts`'s own library functions (dependency on the root package
+/// through the workspace; nothing here lives in `src/`).
+///
+/// usage: bts_inmem KERNEL DIR WARMUP REPS
+///   KERNEL: asof | asof_by | bars | rolling_sum | rolling_min | groupby
+///   DIR:    directory with the raw arrays written by `scripts/gen_sample.py --bin`
+///
+/// Prints one line: `kernel=K n=N check=HEX times_ns=t1,t2,...` where `check` is an FNV-1a hash
+/// of the complete result (every value's bits), compared against the C++ reference.
+namespace bts_inmem
+
+priv const FNV0: u64 = 14695981039346656037
+priv const NULL_MARK: u64 = 0x6E756C6C6E756C6C
+
+@overflow(wrap)
+@inline
+priv fn fnv(h: u64, x: u64) -> u64 {
+    (h ^ x) * 1099511628211
+}
+
+priv fn load_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+priv fn load_i64(path: str) -> Vec<i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = load_bytes(path)?
+    let n: u64 = b.len() / 8
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(std.bytes.load_u64_le(b, i * 8).to_i64())
+    }
+    out
+}
+
+priv fn load_f64(path: str) -> Vec<f64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = load_bytes(path)?
+    let n: u64 = b.len() / 8
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(std.f64.from_bits(std.bytes.load_u64_le(b, i * 8)))
+    }
+    out
+}
+
+priv fn hash_i64s(h: u64, v: [i64]) -> u64 {
+    let a: u64 = h
+    for x in v {
+        a = fnv(a, x.to_u64())
+    }
+    a
+}
+
+priv fn hash_f64s(h: u64, v: [f64]) -> u64 {
+    let a: u64 = h
+    for x in v {
+        a = fnv(a, x.to_bits())
+    }
+    a
+}
+
+/// Column-major hash of a result table; a null slot hashes as `NULL_MARK`.
+priv fn hash_table(t: bts.Table) -> u64 {
+    let h: u64 = FNV0
+    for k in 0..t.columns.len() {
+        let c = t.columns[k]
+        let n: u64 = c.len()
+        match c.data {
+            .Int64 { v } => {
+                for i in 0..n {
+                    h = fnv(h, if c.is_null(i) { NULL_MARK } else { v[i].to_u64() })
+                }
+            },
+            .Timestamp { v, .. } => {
+                for i in 0..n {
+                    h = fnv(h, if c.is_null(i) { NULL_MARK } else { v[i].to_u64() })
+                }
+            },
+            .Float64 { v } => {
+                for i in 0..n {
+                    h = fnv(h, if c.is_null(i) { NULL_MARK } else { v[i].to_bits() })
+                }
+            },
+            .Utf8 { .. } => {
+                h = fnv(h, NULL_MARK)
+            },
+        }
+    }
+    h
+}
+
+priv struct Inputs {
+    priv lts: Vec<i64>,
+    priv lkey: Vec<i64>,
+    priv px: Vec<f64>,
+    priv qty: Vec<i64>,
+    priv rts: Vec<i64>,
+    priv rkey: Vec<i64>,
+}
+
+priv fn load_inputs(dir: str) -> Inputs needs { std.sys.Fs } fails { std.sys.IoError } {
+    Inputs {
+        lts: load_i64("$dir/trades_ts.i64")?,
+        lkey: load_i64("$dir/trades_sym_id.i64")?,
+        px: load_f64("$dir/trades_px.f64")?,
+        qty: load_i64("$dir/trades_qty.i64")?,
+        rts: load_i64("$dir/quotes_ts.i64")?,
+        rkey: load_i64("$dir/quotes_sym_id.i64")?,
+    }
+}
+
+priv fn trades_table(d: Inputs) -> bts.Table fails { bts.BtsError } {
+    let cols: Vec<bts.Column> = [
+        bts.Column.from_timestamps("ts", d.lts.clone(), .Us),
+        bts.Column.from_i64("sym_id", d.lkey.clone()),
+        bts.Column.from_f64("px", d.px.clone()),
+        bts.Column.from_i64("qty", d.qty.clone()),
+    ]
+    bts.Table.from_columns(move cols)?
+}
+
+/// One timed run of `kernel`: (elapsed ns, result hash).
+priv fn run_once(kernel: str, d: Inputs, trades: bts.Table) -> (u64, u64) fails { bts.BtsError } {
+    if kernel == "asof" {
+        let t0: u64 = std.perf.now_ns()
+        let r: Vec<i64> = bts.asof_indices(d.lts, .None, d.rts, .None)
+        let t1: u64 = std.perf.now_ns()
+        return (t1 - t0, hash_i64s(FNV0, r))
+    }
+    if kernel == "asof_by" {
+        let lk = bts.Column.from_i64("sym_id", d.lkey.clone())
+        let rk = bts.Column.from_i64("sym_id", d.rkey.clone())
+        let t0: u64 = std.perf.now_ns()
+        let gr = bts.KeyIndex.build(rk, false)?
+        let lg: Vec<u32> = gr.index.probe(rk, lk)?
+        let r: Vec<i64> = bts.asof_indices_by(d.lts, .None, lg, d.rts, .None, gr.gids, gr.index.len())
+        let t1: u64 = std.perf.now_ns()
+        return (t1 - t0, hash_i64s(FNV0, r))
+    }
+    if kernel == "bars" {
+        let t = trades.clone()
+        let t0: u64 = std.perf.now_ns()
+        let out = bts.bars(move t, bts.BarsOptions { ts: "ts", every: "1m", price: "px", volume: "qty", by: "sym_id" })?
+        let t1: u64 = std.perf.now_ns()
+        return (t1 - t0, hash_table(out))
+    }
+    if kernel == "groupby" {
+        let t0: u64 = std.perf.now_ns()
+        let out = bts.group_by(trades, bts.GroupByOptions { by: "sym_id", col: "px", ops: [.Sum, .Count, .Mean, .Min, .Max] })?
+        let t1: u64 = std.perf.now_ns()
+        return (t1 - t0, hash_table(out))
+    }
+    if kernel == "rolling_sum" || kernel == "rolling_min" {
+        let segs: Vec<u64> = [0, d.px.len()]
+        let op: bts.RollOp = if kernel == "rolling_sum" { .Sum } else { .Min }
+        let t0: u64 = std.perf.now_ns()
+        let r = bts.rolling_segments(d.px, segs, 100, 1, op)
+        let t1: u64 = std.perf.now_ns()
+        return (t1 - t0, hash_f64s(FNV0, r.values))
+    }
+    fail bts.BtsError.Usage { msg: "unknown kernel '$kernel'" }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() < 4 {
+        std.sys.Stdio.eprintln("usage: bts_inmem KERNEL DIR WARMUP REPS")
+        return 2
+    }
+    let kernel: str = a[0]
+    let dir: str = a[1]
+    let warmup: u64 = std.num.parse_u64(a[2]) ?? 1
+    let reps: u64 = std.num.parse_u64(a[3]) ?? 1
+    let d = load_inputs(dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bts_inmem: cannot read the arrays in $dir")
+            return 1
+        },
+    }
+    let times: Vec<u64> = Vec.new()
+    let check: u64 = 0
+    let ok: bool = try {
+        let trades = trades_table(d)?
+        for k in 0..(warmup + reps) {
+            let (ns, h) = run_once(kernel, d, trades)?
+            if k > 0 && h != check {
+                fail bts.BtsError.Invalid { msg: "result hash changed between runs" }
+            }
+            check = h
+            if k >= warmup {
+                times.push(ns)
+            }
+        }
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bts_inmem: ${e.message()}")
+            false
+        },
+    }
+    if !ok {
+        return 1
+    }
+    let line = std.bytes.Bytes.new()
+    line.push_str("kernel=$kernel n=${d.lts.len()} check=")
+    line.push_u64(check)
+    line.push_str(" times_ns=")
+    for i in 0..times.len() {
+        if i > 0 {
+            line.push_byte(',')
+        }
+        line.push_u64(times[i])
+    }
+    line.push_byte('\n')
+    try { std.sys.Stdio.write_out(line.view_of())?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+}

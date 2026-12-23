@@ -1,0 +1,125 @@
+section,size,op,format,engine,threads,reps,median_s,min_s,max_s,peak_rss_mb,vs_bts,verified
+file_to_answer,1m,asof,parquet,bts,1,5,0.2911,0.2884,0.2956,127.0,1.0,reference
+file_to_answer,1m,asof,parquet,duckdb,1,5,0.751,0.7494,0.7526,234.5,2.58,exact
+file_to_answer,1m,asof,parquet,duckdb,8,5,0.4055,0.3811,0.4093,380.1,1.39,exact
+file_to_answer,1m,asof,parquet,polars,1,5,0.4016,0.3996,0.4035,133.8,1.38,exact
+file_to_answer,1m,asof,parquet,polars,8,5,0.2467,0.2417,0.2654,160.0,0.85,exact
+file_to_answer,1m,asof,csv,bts,1,5,0.6444,0.6388,0.6479,119.2,1.0,reference
+file_to_answer,1m,asof,csv,duckdb,1,5,1.2872,1.2788,1.2903,342.9,2.0,exact
+file_to_answer,1m,asof,csv,duckdb,8,5,0.5714,0.5312,0.5827,457.1,0.89,exact
+file_to_answer,1m,asof,csv,polars,1,5,2.0658,2.059,2.0683,204.9,3.21,exact
+file_to_answer,1m,asof,csv,polars,8,5,0.5706,0.5131,0.5826,246.3,0.89,exact
+file_to_answer,1m,asof_by,parquet,bts,1,5,0.3639,0.3629,0.4127,133.5,1.0,reference
+file_to_answer,1m,asof_by,parquet,duckdb,1,5,1.2487,1.2465,1.2503,300.5,3.43,exact
+file_to_answer,1m,asof_by,parquet,duckdb,8,5,0.5058,0.502,0.524,465.3,1.39,exact
+file_to_answer,1m,asof_by,parquet,polars,1,5,0.5414,0.5397,0.5484,252.7,1.49,exact
+file_to_answer,1m,asof_by,parquet,polars,8,5,0.3002,0.2945,0.309,293.5,0.82,exact
+file_to_answer,1m,asof_by,csv,bts,1,5,0.7601,0.7534,0.762,159.9,1.0,reference
+file_to_answer,1m,asof_by,csv,duckdb,1,5,1.8275,1.8146,1.8393,358.7,2.4,exact
+file_to_answer,1m,asof_by,csv,duckdb,8,5,0.6366,0.6318,0.6605,595.8,0.84,exact
+file_to_answer,1m,asof_by,csv,polars,1,5,2.2522,2.2491,2.2561,282.0,2.96,exact
+file_to_answer,1m,asof_by,csv,polars,8,5,0.615,0.5945,0.6421,357.4,0.81,exact
+file_to_answer,1m,bars,parquet,bts,1,5,0.094,0.0936,0.0948,67.5,1.0,reference
+file_to_answer,1m,bars,parquet,duckdb,1,5,0.2297,0.2291,0.2302,103.0,2.44,exact
+file_to_answer,1m,bars,parquet,duckdb,8,5,0.2518,0.2337,0.2802,102.8,2.68,exact
+file_to_answer,1m,bars,parquet,polars,1,5,0.4876,0.4805,0.5307,231.5,5.19,exact
+file_to_answer,1m,bars,parquet,polars,8,5,0.3093,0.306,0.3211,311.6,3.29,exact
+file_to_answer,1m,bars,csv,bts,1,5,0.3147,0.3113,0.4428,85.3,1.0,reference
+file_to_answer,1m,bars,csv,duckdb,1,5,0.5121,0.511,0.514,144.7,1.63,exact
+file_to_answer,1m,bars,csv,duckdb,8,5,0.3303,0.3249,0.4088,167.6,1.05,exact
+file_to_answer,1m,bars,csv,polars,1,5,1.3497,1.3417,1.3705,251.8,4.29,exact
+file_to_answer,1m,bars,csv,polars,8,5,0.5791,0.5698,0.6218,310.7,1.84,exact
+file_to_answer,1m,rolling,parquet,bts,1,5,0.4117,0.4101,0.4244,166.5,1.0,reference
+file_to_answer,1m,rolling,parquet,duckdb,1,5,1.5246,1.5244,1.5606,198.5,3.7,"ok(tol, max_rel=1.3e-15)"
+file_to_answer,1m,rolling,parquet,duckdb,8,5,0.5472,0.4978,0.5956,473.6,1.33,"ok(tol, max_rel=1.3e-15)"
+file_to_answer,1m,rolling,parquet,polars,1,5,0.5041,0.5032,0.5214,137.8,1.22,"ok(tol, max_rel=1.4e-15)"
+file_to_answer,1m,rolling,parquet,polars,8,5,0.2845,0.269,0.2895,160.7,0.69,"ok(tol, max_rel=1.4e-15)"
+file_to_answer,1m,rolling,csv,bts,1,5,0.5876,0.5857,0.6388,161.6,1.0,reference
+file_to_answer,1m,rolling,csv,duckdb,1,5,1.8016,1.7967,1.806,258.8,3.07,"ok(tol, max_rel=1.3e-15)"
+file_to_answer,1m,rolling,csv,duckdb,8,5,0.6346,0.6233,0.7715,488.3,1.08,"ok(tol, max_rel=1.3e-15)"
+file_to_answer,1m,rolling,csv,polars,1,5,1.3356,1.3298,1.3586,162.8,2.27,"ok(tol, max_rel=1.3e-15)"
+file_to_answer,1m,rolling,csv,polars,8,5,0.548,0.4553,0.5673,208.3,0.93,"ok(tol, max_rel=1.3e-15)"
+file_to_answer,1m,groupby,parquet,bts,1,5,0.0516,0.0505,0.0524,34.8,1.0,reference
+file_to_answer,1m,groupby,parquet,duckdb,1,5,0.1651,0.1632,0.1674,94.3,3.2,exact
+file_to_answer,1m,groupby,parquet,duckdb,8,5,0.177,0.1648,0.1855,90.5,3.43,exact
+file_to_answer,1m,groupby,parquet,polars,1,5,0.1916,0.191,0.2258,108.9,3.71,"ok(tol, max_rel=1.4e-15)"
+file_to_answer,1m,groupby,parquet,polars,8,5,0.1928,0.1867,0.194,120.0,3.74,"ok(tol, max_rel=5.3e-14)"
+file_to_answer,1m,groupby,csv,bts,1,5,0.2055,0.2025,0.2854,81.0,1.0,reference
+file_to_answer,1m,groupby,csv,duckdb,1,5,0.365,0.3643,0.4004,142.0,1.78,exact
+file_to_answer,1m,groupby,csv,duckdb,8,5,0.2712,0.2597,0.286,161.4,1.32,"ok(tol, max_rel=5.0e-14)"
+file_to_answer,1m,groupby,csv,polars,1,5,0.277,0.2765,0.279,141.5,1.35,"ok(tol, max_rel=4.2e-16)"
+file_to_answer,1m,groupby,csv,polars,8,5,0.2328,0.2254,0.2382,171.8,1.13,"ok(tol, max_rel=5.1e-14)"
+file_to_answer,20m,asof,parquet,bts,1,3,5.1819,5.1797,5.2656,1267.0,1.0,reference
+file_to_answer,20m,asof,parquet,duckdb,1,3,12.1982,12.1813,12.2618,3170.0,2.35,exact
+file_to_answer,20m,asof,parquet,duckdb,8,3,2.5323,2.4039,2.5772,3362.6,0.49,exact
+file_to_answer,20m,asof,parquet,polars,1,3,4.8006,4.7019,5.1032,286.9,0.93,exact
+file_to_answer,20m,asof,parquet,polars,8,3,1.3614,1.1674,1.3864,745.1,0.26,exact
+file_to_answer,20m,asof,csv,bts,1,3,11.8587,11.8217,11.8681,1646.1,1.0,reference
+file_to_answer,20m,asof,csv,duckdb,1,3,21.2567,21.248,21.259,3766.8,1.79,exact
+file_to_answer,20m,asof,csv,duckdb,8,3,3.6739,3.4019,3.6787,4313.2,0.31,exact
+file_to_answer,20m,asof,csv,polars,1,3,38.038,37.986,38.2045,498.4,3.21,exact
+file_to_answer,20m,asof,csv,polars,8,3,5.7036,5.4615,5.8393,1644.6,0.48,exact
+file_to_answer,20m,asof_by,parquet,bts,1,3,7.1824,7.1229,7.3868,1689.1,1.0,reference
+file_to_answer,20m,asof_by,parquet,duckdb,1,3,22.046,21.7244,22.3496,4217.7,3.07,exact
+file_to_answer,20m,asof_by,parquet,duckdb,8,3,4.3583,3.6956,4.7638,4628.4,0.61,exact
+file_to_answer,20m,asof_by,parquet,polars,1,3,9.2555,7.793,11.2225,2860.9,1.29,exact
+file_to_answer,20m,asof_by,parquet,polars,8,3,2.0064,1.8465,2.9772,3305.3,0.28,exact
+file_to_answer,20m,asof_by,csv,bts,1,3,14.7586,14.4698,15.2106,2180.1,1.0,reference
+file_to_answer,20m,asof_by,csv,duckdb,1,3,31.9913,31.8065,32.0939,4945.1,2.17,exact
+file_to_answer,20m,asof_by,csv,duckdb,8,3,5.1519,5.0372,5.3988,5367.9,0.35,exact
+file_to_answer,20m,asof_by,csv,polars,1,3,41.6101,41.5921,41.8637,2819.3,2.82,exact
+file_to_answer,20m,asof_by,csv,polars,8,3,6.8415,6.488,7.0084,3352.4,0.46,exact
+file_to_answer,20m,bars,parquet,bts,1,3,1.83,1.8277,1.8312,1140.5,1.0,reference
+file_to_answer,20m,bars,parquet,duckdb,1,3,1.8032,1.801,1.831,270.4,0.99,exact
+file_to_answer,20m,bars,parquet,duckdb,8,3,0.5086,0.5005,0.5211,373.9,0.28,exact
+file_to_answer,20m,bars,parquet,polars,1,3,17.2918,17.2563,17.2928,2715.1,9.45,exact
+file_to_answer,20m,bars,parquet,polars,8,3,3.4627,3.4063,3.4988,3060.1,1.89,exact
+file_to_answer,20m,bars,csv,bts,1,3,5.8702,5.8534,5.8714,1695.7,1.0,reference
+file_to_answer,20m,bars,csv,duckdb,1,3,6.8044,6.8038,6.8056,973.7,1.16,exact
+file_to_answer,20m,bars,csv,duckdb,8,3,1.2136,1.2013,1.227,982.7,0.21,exact
+file_to_answer,20m,bars,csv,polars,1,3,34.4072,34.404,34.5896,2589.3,5.86,exact
+file_to_answer,20m,bars,csv,polars,8,3,6.5039,6.397,6.8265,3048.0,1.11,exact
+file_to_answer,20m,rolling,parquet,bts,1,3,8.0318,8.0242,8.0519,2429.0,1.0,reference
+file_to_answer,20m,rolling,parquet,duckdb,1,3,27.7129,27.703,27.8711,2140.4,3.45,"ok(tol, max_rel=1.5e-15)"
+file_to_answer,20m,rolling,parquet,duckdb,8,3,5.33,4.1724,5.9404,3121.3,0.66,"ok(tol, max_rel=1.5e-15)"
+file_to_answer,20m,rolling,parquet,polars,1,3,11.2554,8.7458,11.6828,280.7,1.4,"ok(tol, max_rel=1.5e-15)"
+file_to_answer,20m,rolling,parquet,polars,8,3,6.5613,4.0136,6.983,937.2,0.82,"ok(tol, max_rel=1.5e-15)"
+file_to_answer,20m,rolling,csv,bts,1,3,15.1457,13.9258,16.1551,2425.7,1.0,reference
+file_to_answer,20m,rolling,csv,duckdb,1,3,32.3589,32.1783,32.4519,2797.5,2.14,"ok(tol, max_rel=1.5e-15)"
+file_to_answer,20m,rolling,csv,duckdb,8,3,5.0111,4.7862,5.0413,3566.4,0.33,"ok(tol, max_rel=1.5e-15)"
+file_to_answer,20m,rolling,csv,polars,1,3,24.222,23.4644,25.0279,459.7,1.6,"ok(tol, max_rel=1.5e-15)"
+file_to_answer,20m,rolling,csv,polars,8,3,8.5941,4.1359,9.3409,1015.1,0.57,"ok(tol, max_rel=1.5e-15)"
+file_to_answer,20m,groupby,parquet,bts,1,3,0.9547,0.9521,0.9585,655.8,1.0,reference
+file_to_answer,20m,groupby,parquet,duckdb,1,3,0.4165,0.4147,0.4175,153.5,0.44,exact
+file_to_answer,20m,groupby,parquet,duckdb,8,3,0.2317,0.1961,0.2553,166.8,0.24,"ok(tol, max_rel=2.7e-13)"
+file_to_answer,20m,groupby,parquet,polars,1,3,0.5474,0.5465,0.5502,129.4,0.57,"ok(tol, max_rel=1.8e-14)"
+file_to_answer,20m,groupby,parquet,polars,8,3,0.26,0.2584,0.2631,320.3,0.27,"ok(tol, max_rel=2.5e-13)"
+file_to_answer,20m,groupby,csv,bts,1,3,3.6587,3.6507,3.667,1390.8,1.0,reference
+file_to_answer,20m,groupby,csv,duckdb,1,3,3.6943,3.6909,3.6998,820.2,1.01,exact
+file_to_answer,20m,groupby,csv,duckdb,8,3,0.7494,0.7479,0.7636,985.7,0.2,"ok(tol, max_rel=2.6e-13)"
+file_to_answer,20m,groupby,csv,polars,1,3,2.0059,2.0028,2.053,288.0,0.55,"ok(tol, max_rel=4.2e-16)"
+file_to_answer,20m,groupby,csv,polars,8,3,0.5607,0.5351,0.5664,908.2,0.15,"ok(tol, max_rel=2.8e-13)"
+inmem,1m,asof,memory,bts,1,5,0.005959,0.005922,0.006136,,1.0,match
+inmem,1m,asof,memory,cpp,1,5,0.006521,0.00647,0.00665,,1.09,match
+inmem,1m,asof_by,memory,bts,1,5,0.017801,0.017775,0.019335,,1.0,match
+inmem,1m,asof_by,memory,cpp,1,5,0.014622,0.014602,0.01469,,0.82,match
+inmem,1m,bars,memory,bts,1,5,0.025445,0.025393,0.027423,,1.0,match
+inmem,1m,bars,memory,cpp,1,5,0.009496,0.009445,0.00961,,0.37,match
+inmem,1m,rolling_sum,memory,bts,1,5,0.003712,0.0037,0.003727,,1.0,match
+inmem,1m,rolling_sum,memory,cpp,1,5,0.002685,0.002609,0.002924,,0.72,match
+inmem,1m,rolling_min,memory,bts,1,5,0.003721,0.003696,0.003743,,1.0,match
+inmem,1m,rolling_min,memory,cpp,1,5,0.002649,0.002614,0.002866,,0.71,match
+inmem,1m,groupby,memory,bts,1,5,0.007243,0.007215,0.007561,,1.0,match
+inmem,1m,groupby,memory,cpp,1,5,0.005341,0.005317,0.005564,,0.74,match
+inmem,20m,asof,memory,bts,1,3,0.182475,0.181888,0.183081,,1.0,match
+inmem,20m,asof,memory,cpp,1,3,0.150631,0.150599,0.150653,,0.83,match
+inmem,20m,asof_by,memory,bts,1,3,0.495341,0.494034,0.495936,,1.0,match
+inmem,20m,asof_by,memory,cpp,1,3,0.314255,0.314126,0.314453,,0.63,match
+inmem,20m,bars,memory,bts,1,3,0.708098,0.70529,0.710221,,1.0,match
+inmem,20m,bars,memory,cpp,1,3,0.198171,0.198115,0.198722,,0.28,match
+inmem,20m,rolling_sum,memory,bts,1,3,0.190169,0.188311,0.191435,,1.0,match
+inmem,20m,rolling_sum,memory,cpp,1,3,0.083233,0.083106,0.083296,,0.44,match
+inmem,20m,rolling_min,memory,bts,1,3,0.190846,0.189714,0.191839,,1.0,match
+inmem,20m,rolling_min,memory,cpp,1,3,0.08391,0.083733,0.083966,,0.44,match
+inmem,20m,groupby,memory,bts,1,3,0.173589,0.173249,0.17372,,1.0,match
+inmem,20m,groupby,memory,cpp,1,3,0.107763,0.107759,0.108477,,0.62,match
