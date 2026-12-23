@@ -1,0 +1,401 @@
+/// Rolling windows over the last `W` rows (the current row and `W - 1` before it, within each
+/// key when `by` is given): `sum`, `mean`, `min`, `max`.
+///
+/// Algorithm: the van Herk-Gil-Werman block scan. Rows are cut into blocks of `W` (per
+/// segment). A backward pass stores each row's suffix aggregate up to its block end; a forward
+/// pass keeps the prefix aggregate from its block start. A window `[i - W + 1, i]` covers at
+/// most two blocks, so its result is `suffix[i - W + 1] (op) prefix[i]`: O(N) regardless of
+/// `W`, with no deque and no data-dependent branches (3 comparisons per element for min/max).
+///
+/// The same decomposition gives `sum` without subtracting values that leave the window, so
+/// there is no floating-point drift (each result adds at most `2W` values) and infinities
+/// leaving the window cannot poison later results.
+///
+/// Nulls and NaNs are missing values: they are skipped, and a row whose window holds fewer than
+/// `min_periods` valid values is null. With no missing values and `min_periods == 1` the
+/// kernels run on the raw slice with no extra pass (the fast path).
+namespace bts
+
+/// A rolling aggregate.
+@derive(Copy, Eq, Show)
+pub enum RollOp {
+    Sum,
+    Mean,
+    Min,
+    Max,
+}
+
+/// `sum`, `mean`, `min`, `max`.
+pub fn RollOp.label(op: RollOp) -> str {
+    match op {
+        .Sum => "sum",
+        .Mean => "mean",
+        .Min => "min",
+        .Max => "max",
+    }
+}
+
+/// Parse a comma-separated list of rolling ops (`sum,mean,min,max`).
+pub fn parse_roll_ops(s: str) -> Vec<RollOp> fails { BtsError } {
+    let out: Vec<RollOp> = Vec.new()
+    for part in s.split(",") {
+        let p: str = part.trim()
+        let op: RollOp = if p == "sum" { .Sum }
+            else if p == "mean" { .Mean }
+            else if p == "min" { .Min }
+            else if p == "max" { .Max }
+            else { fail BtsError.Usage { msg: "unknown rolling op '$p' (expected sum, mean, min, max)" } }
+        if out.contains(op) {
+            fail BtsError.Usage { msg: "rolling op '$p' listed twice" }
+        }
+        out.push(op)
+    }
+    if out.is_empty() {
+        fail BtsError.Usage { msg: "--ops needs at least one of sum, mean, min, max" }
+    }
+    out
+}
+
+/// What [[rolling]] computes.
+pub struct RollingOptions {
+    /// Value column (`Float64` or `Int64`; computed as `f64`).
+    pub col: str
+    /// Window length in rows (`>= 1`; may exceed the row count).
+    pub window: u64
+    /// Aggregates to compute, in output order.
+    pub ops: Vec<RollOp>
+    /// Key column: windows never cross keys and rows keep their input order. Empty for none.
+    pub by: str = ""
+    /// Time column: when given, rows must be in time order (within each key) or `sort` is needed.
+    pub ts: str = ""
+    /// Sort unsorted input (stably, by `ts`) instead of failing.
+    pub sort: bool = false
+    /// Minimum valid values in a window for a non-null result (`1..=window`).
+    pub min_periods: u64 = 1
+    /// Columns to copy into the output before the results; empty means `ts`, `by`, `col`.
+    pub keep: Vec<str> = []
+}
+
+/// Rolling results: one value per row and per-row validity (empty when every row is valid).
+pub struct RollResult {
+    pub values: Vec<f64>,
+    pub valid: Vec<bool>,
+}
+
+/// End of the block that starts at `bs` within segment end `b`.
+@inline
+priv fn block_end(bs: u64, b: u64, w: u64) -> u64 {
+    if b - bs > w { bs + w } else { b }
+}
+
+/// Rolling min over `x[a..b]` into `out[a..b]` (values must not be NaN).
+priv fn vhgw_min(x: [f64], a: u64, b: u64, w: u64, mut suf: Vec<f64>, mut out: Vec<f64>) {
+    let bs: u64 = a
+    while bs < b {
+        let be: u64 = block_end(bs, b, w)
+        let m: f64 = std.f64.INFINITY
+        let k: u64 = be
+        while k > bs {
+            k -= 1
+            let v: f64 = x[k]
+            if v < m {
+                m = v
+            }
+            suf[k] = m
+        }
+        bs = be
+    }
+    let first_end: u64 = block_end(a, b, w)
+    let pre: f64 = std.f64.INFINITY
+    for i in a..first_end {
+        let v: f64 = x[i]
+        if v < pre {
+            pre = v
+        }
+        out[i] = pre
+    }
+    bs = first_end
+    while bs < b {
+        let be: u64 = block_end(bs, b, w)
+        pre = std.f64.INFINITY
+        for i in bs..be {
+            let v: f64 = x[i]
+            if v < pre {
+                pre = v
+            }
+            let s: f64 = suf[i + 1 - w]
+            out[i] = if s < pre { s } else { pre }
+        }
+        bs = be
+    }
+}
+
+/// Rolling max over `x[a..b]` into `out[a..b]` (values must not be NaN).
+priv fn vhgw_max(x: [f64], a: u64, b: u64, w: u64, mut suf: Vec<f64>, mut out: Vec<f64>) {
+    let bs: u64 = a
+    while bs < b {
+        let be: u64 = block_end(bs, b, w)
+        let m: f64 = std.f64.NEG_INFINITY
+        let k: u64 = be
+        while k > bs {
+            k -= 1
+            let v: f64 = x[k]
+            if v > m {
+                m = v
+            }
+            suf[k] = m
+        }
+        bs = be
+    }
+    let first_end: u64 = block_end(a, b, w)
+    let pre: f64 = std.f64.NEG_INFINITY
+    for i in a..first_end {
+        let v: f64 = x[i]
+        if v > pre {
+            pre = v
+        }
+        out[i] = pre
+    }
+    bs = first_end
+    while bs < b {
+        let be: u64 = block_end(bs, b, w)
+        pre = std.f64.NEG_INFINITY
+        for i in bs..be {
+            let v: f64 = x[i]
+            if v > pre {
+                pre = v
+            }
+            let s: f64 = suf[i + 1 - w]
+            out[i] = if s > pre { s } else { pre }
+        }
+        bs = be
+    }
+}
+
+/// Rolling sum over `x[a..b]` into `out[a..b]`: suffix sum of the window's first block plus
+/// prefix sum of its last block (a window that is exactly one block is that block's prefix).
+priv fn block_sum(x: [f64], a: u64, b: u64, w: u64, mut suf: Vec<f64>, mut out: Vec<f64>) {
+    let bs: u64 = a
+    while bs < b {
+        let be: u64 = block_end(bs, b, w)
+        let s: f64 = 0.0
+        let k: u64 = be
+        while k > bs {
+            k -= 1
+            s += x[k]
+            suf[k] = s
+        }
+        bs = be
+    }
+    let first_end: u64 = block_end(a, b, w)
+    let pre: f64 = 0.0
+    for i in a..first_end {
+        pre += x[i]
+        out[i] = pre
+    }
+    bs = first_end
+    while bs < b {
+        let be: u64 = block_end(bs, b, w)
+        // The last row of a full block has a window equal to the block itself.
+        let split: u64 = if be == bs + w { be - 1 } else { be }
+        pre = 0.0
+        for i in bs..split {
+            pre += x[i]
+            out[i] = suf[i + 1 - w] + pre
+        }
+        if split < be {
+            pre += x[split]
+            out[split] = pre
+        }
+        bs = be
+    }
+}
+
+/// Run `op`'s block kernel over each segment of `x` (no NaN allowed in `x`).
+priv fn run_kernel(op: RollOp, x: [f64], segs: [u64], w: u64) -> Vec<f64> {
+    let n: u64 = x.len()
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let suf: Vec<f64> = Vec.filled(n, 0.0)
+    for k in 0..(segs.len() - 1) {
+        let a: u64 = segs[k]
+        let b: u64 = segs[k + 1]
+        if a == b {
+            continue
+        }
+        match op {
+            .Min => vhgw_min(x, a, b, w, mut suf, mut out),
+            .Max => vhgw_max(x, a, b, w, mut suf, mut out),
+            .Sum | .Mean => block_sum(x, a, b, w, mut suf, mut out),
+        }
+    }
+    out
+}
+
+/// Rolling `op` with window `w >= 1` and `min_periods` `mp >= 1` over each segment
+/// `[segs[k], segs[k + 1])` of `x` (NaN marks a missing value; `segs` starts at 0 and ends at
+/// `x.len()`).
+pub fn rolling_segments(x: [f64], segs: [u64], w: u64, mp: u64, op: RollOp) -> RollResult {
+    let n: u64 = x.len()
+    let has_nan: bool = for v in x {
+        if v.is_nan() {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_nan && mp <= 1 {
+        // Fast path: every window holds min(w, rows so far in segment) valid values.
+        let vals: Vec<f64> = run_kernel(op, x, segs, w)
+        if op == .Mean {
+            for k in 0..(segs.len() - 1) {
+                let a: u64 = segs[k]
+                for i in a..segs[k + 1] {
+                    let c: u64 = if i - a + 1 < w { i - a + 1 } else { w }
+                    vals[i] = vals[i] / c.to_f64()
+                }
+            }
+        }
+        return RollResult { values: move vals, valid: [] }
+    }
+    // Missing values become the op's identity; counts decide validity.
+    let fill: f64 = match op {
+        .Sum | .Mean => 0.0,
+        .Min => std.f64.INFINITY,
+        .Max => std.f64.NEG_INFINITY,
+    }
+    let xs: Vec<f64> = [if v.is_nan() { fill } else { v } for v in x]
+    let vals: Vec<f64> = run_kernel(op, xs, segs, w)
+    let valid: Vec<bool> = Vec.filled(n, false)
+    let all_valid: bool = true
+    for k in 0..(segs.len() - 1) {
+        let a: u64 = segs[k]
+        let c: u64 = 0
+        for i in a..segs[k + 1] {
+            if !x[i].is_nan() {
+                c += 1
+            }
+            if i >= a + w && !x[i - w].is_nan() {
+                c -= 1
+            }
+            let ok: bool = c >= mp && c > 0
+            valid[i] = ok
+            if ok {
+                if op == .Mean {
+                    vals[i] = vals[i] / c.to_f64()
+                }
+            } else {
+                vals[i] = 0.0
+                all_valid = false
+            }
+        }
+    }
+    RollResult { values: move vals, valid: if all_valid { [] } else { move valid } }
+}
+
+/// Rolling windows over `t` (see [[RollingOptions]]). Output: the `keep` columns, then one
+/// `Float64` column `<col>_rolling_<op>` per op, one row per input row (input order, or time
+/// order when `sort` reordered rows).
+pub fn rolling(move t: Table, opts: RollingOptions) -> Table fails { BtsError } {
+    if opts.window == 0 {
+        fail BtsError.Invalid { msg: "rolling window must be at least 1 row" }
+    }
+    if opts.min_periods == 0 || opts.min_periods > opts.window {
+        fail BtsError.Invalid { msg: "min_periods must be between 1 and the window (${opts.window}), got ${opts.min_periods}" }
+    }
+    if opts.ops.is_empty() {
+        fail BtsError.Invalid { msg: "rolling needs at least one op" }
+    }
+    let keyed: bool = !opts.by.is_empty()
+    let no_groups: Vec<u32> = []
+    let grouping: Option<Grouping> = if keyed { .Some(KeyIndex.build(t.col(opts.by)?, true)?) } else { .None }
+    if !opts.ts.is_empty() {
+        let bad: Option<u64> = {
+            let c = t.col(opts.ts)?
+            match grouping {
+                .Some(gr) => first_unsorted_in_groups(time_values(c)?.view_of(), c.validity, gr.gids, gr.index.len()),
+                .None => first_unsorted(time_values(c)?.view_of(), c.validity),
+            }
+        }
+        if bad is .Some(row) {
+            if !opts.sort {
+                let e: BtsError = match grouping {
+                    .Some(gr) => unsorted_error("input", t.col(opts.ts)?, row, gr.gids, gr.index.describe(t.col(opts.by)?, gr.gids[row])),
+                    .None => unsorted_error("input", t.col(opts.ts)?, row, no_groups, ""),
+                }
+                fail e
+            }
+            t = Table.sorted_by_time(move t, opts.ts)?
+            if keyed {
+                grouping = .Some(KeyIndex.build(t.col(opts.by)?, true)?)
+            }
+        }
+    }
+    let x: Vec<f64> = numeric_as_f64(t.col(opts.col)?)?
+    let n: u64 = x.len()
+    let results: Vec<RollResult> = Vec.new()
+    match grouping {
+        .None => {
+            let segs: Vec<u64> = [0, n]
+            for op in opts.ops {
+                results.push(rolling_segments(x, segs, opts.window, opts.min_periods, op))
+            }
+        },
+        .Some(gr) => {
+            // Stable counting sort of rows by group: group g owns order[segs[g]..segs[g + 1]].
+            let groups: u64 = gr.index.len()
+            let segs: Vec<u64> = Vec.filled(groups + 1, 0u64)
+            for g in gr.gids {
+                segs[g.to_u64() + 1] += 1
+            }
+            for g in 0..groups {
+                segs[g + 1] += segs[g]
+            }
+            let cursor: Vec<u64> = segs.clone()
+            let order: Vec<u64> = Vec.filled(n, 0u64)
+            for i in 0..n {
+                let g: u64 = gr.gids[i].to_u64()
+                order[cursor[g]] = i
+                cursor[g] += 1
+            }
+            let xs: Vec<f64> = [x[r] for r in order]
+            for op in opts.ops {
+                let r: RollResult = rolling_segments(xs, segs, opts.window, opts.min_periods, op)
+                // Scatter back to input row order.
+                let vals: Vec<f64> = Vec.filled(n, 0.0)
+                for k in 0..n {
+                    vals[order[k]] = r.values[k]
+                }
+                let valid: Vec<bool> = []
+                if !r.valid.is_empty() {
+                    valid = Vec.filled(n, false)
+                    for k in 0..n {
+                        valid[order[k]] = r.valid[k]
+                    }
+                }
+                results.push(RollResult { values: move vals, valid: move valid })
+            }
+        },
+    }
+    let keep: Vec<str> = if opts.keep.is_empty() {
+        let k: Vec<str> = Vec.new()
+        let cands: Vec<str> = [opts.ts.clone(), opts.by.clone(), opts.col.clone()]
+        for nm in cands {
+            if !nm.is_empty() && !k.contains(nm) {
+                k.push(nm.clone())
+            }
+        }
+        k
+    } else {
+        opts.keep.clone()
+    }
+    let out = Table.select(move t, keep)?
+    let j: u64 = 0
+    for r in move results {
+        let name: str = "${opts.col}_rolling_${opts.ops[j].label()}"
+        let RollResult { values, valid } = move r
+        let validity: Option<NullBitmap> = if valid.is_empty() { .None } else { NullBitmap.from_flags(valid) }
+        out.push_column(Column.from_f64(name, move values).with_validity(move validity)?)?
+        j += 1
+    }
+    out
+}

@@ -1,0 +1,359 @@
+/// Time buckets and OHLCV bars.
+///
+/// Each non-null timestamp `t` falls in bucket `t - mod(t, width)` (floor division, so times
+/// before the epoch bucket correctly). Per bucket (and key, with `by`): open/close are the first
+/// and last non-null, non-NaN prices in timestamp order, high/low their max/min, volume the sum of
+/// non-null, non-NaN volumes, and count every row in the bucket. Rows with a null timestamp
+/// belong to no bucket. A bucket without a valid price has null open/high/low/close; one
+/// without a valid volume has a null volume (SQL `SUM` semantics).
+namespace bts
+
+/// What [[bars]] aggregates.
+pub struct BarsOptions {
+    /// Time column (`Timestamp` or `Int64`).
+    pub ts: str
+    /// Bucket width: `100ms`, `1s`, `5m`, `1h`, `1d`, ... or a raw integer in the column's ticks.
+    pub every: str
+    /// Price column (`Float64` or `Int64`).
+    pub price: str
+    /// Volume column (`Float64` or `Int64`); empty for none.
+    pub volume: str = ""
+    /// Key column; empty for none.
+    pub by: str = ""
+    /// Sort unsorted input (stably, by time) instead of failing.
+    pub sort: bool = false
+}
+
+priv fn suffix_ns(suffix: str) -> Option<i64> {
+    if suffix == "ns" { .Some(1) }
+    else if suffix == "us" { .Some(1_000) }
+    else if suffix == "ms" { .Some(1_000_000) }
+    else if suffix == "s" { .Some(1_000_000_000) }
+    else if suffix == "m" { .Some(60_000_000_000) }
+    else if suffix == "h" { .Some(3_600_000_000_000) }
+    else if suffix == "d" { .Some(86_400_000_000_000) }
+    else { .None }
+}
+
+/// Bucket width in ticks of a time column of type `t`: `<n><unit>` with unit `ns`, `us`, `ms`,
+/// `s`, `m` (minutes), `h`, `d`, or a bare positive integer counting the column's own ticks.
+/// Fails when the width is not positive, overflows, is not a whole number of ticks, or has a
+/// unit while the column is a plain `Int64`.
+pub fn parse_every(s: str, t: ColType) -> i64 fails { BtsError } {
+    let k: u64 = 0
+    while k < s.len() && s.byte(k) >= '0' && s.byte(k) <= '9' {
+        k += 1
+    }
+    let digits: view str = s[..k]
+    let suffix: view str = s[k..]
+    if k == 0 {
+        fail BtsError.Usage { msg: "--every expects a positive width like 100ms, 1s, 5m, 1h, 1d or an integer, got '$s'" }
+    }
+    let n: i64 = std.num.parse_i64(digits) catch {
+        _ => fail BtsError.Usage { msg: "--every width '$s' is too large" },
+    }
+    if n <= 0 {
+        fail BtsError.Usage { msg: "--every width must be positive, got '$s'" }
+    }
+    if suffix.is_empty() {
+        return n
+    }
+    let unit_ns: i64 = suffix_ns(suffix) ?? {
+        fail BtsError.Usage { msg: "--every unit must be ns, us, ms, s, m, h or d, got '$s'" }
+    }
+    let tick_ns: i64 = match t {
+        .Timestamp { unit } => 1_000_000_000 / unit.per_second(),
+        .Int64 | .Float64 | .Utf8 => fail BtsError.Usage { msg: "--every '$s' has a unit but the time column is a plain i64; give the width as an integer in the column's own units" },
+    }
+    let total: i64 = std.i64.checked_mul(n, unit_ns) catch {
+        _ => fail BtsError.Usage { msg: "--every width '$s' is too large" },
+    }
+    if total % tick_ns != 0 {
+        fail BtsError.Usage { msg: "--every '$s' is not a whole number of the time column's ${t.label()} ticks" }
+    }
+    total / tick_ns
+}
+
+/// Start of the bucket of width `w > 0` holding `t` (floor division).
+@inline
+pub fn bucket_start(t: i64, w: i64) -> i64 {
+    let r: i64 = t % w
+    if r < 0 { t - (r + w) } else { t - r }
+}
+
+/// Values of a numeric column as `f64`, with null slots set to NaN (both are skipped).
+pub fn numeric_as_f64(c: Column) -> Vec<f64> fails { BtsError } {
+    let out: Vec<f64> = match c.data {
+        .Float64 { v } => v.clone(),
+        .Int64 { v } => [x.to_f64() for x in v],
+        .Timestamp { .. } | .Utf8 { .. } => fail BtsError.Unsupported { msg: "column '${c.name}' is ${c.col_type().label()}; it must be numeric (f64 or i64)" },
+    }
+    if c.validity is .Some(bm) {
+        for i in 0..out.len() {
+            if bm.is_null(i) {
+                out[i] = std.f64.NAN
+            }
+        }
+    }
+    out
+}
+
+/// Kind of volume input.
+@derive(Copy, Eq)
+priv enum VolKind {
+    NoVolume,
+    Float,
+    Int,
+}
+
+/// Per-group running bar plus the finished bars, as parallel vectors.
+priv struct BarState {
+    // Running bar per group.
+    priv active: Vec<bool>,
+    priv cur: Vec<i64>,
+    priv open: Vec<f64>,
+    priv high: Vec<f64>,
+    priv low: Vec<f64>,
+    priv close: Vec<f64>,
+    priv has_px: Vec<bool>,
+    priv vf: Vec<f64>,
+    priv vi: Vec<i64>,
+    priv has_v: Vec<bool>,
+    priv cnt: Vec<i64>,
+    // Finished bars.
+    priv o_bucket: Vec<i64>,
+    priv o_gid: Vec<u32>,
+    priv o_open: Vec<f64>,
+    priv o_high: Vec<f64>,
+    priv o_low: Vec<f64>,
+    priv o_close: Vec<f64>,
+    priv o_px_ok: Vec<bool>,
+    priv o_vf: Vec<f64>,
+    priv o_vi: Vec<i64>,
+    priv o_v_ok: Vec<bool>,
+    priv o_cnt: Vec<i64>,
+    priv overflow: bool,
+}
+
+priv fn new_state(groups: u64) -> BarState {
+    BarState {
+        active: Vec.filled(groups, false),
+        cur: Vec.filled(groups, 0i64),
+        open: Vec.filled(groups, 0.0),
+        high: Vec.filled(groups, 0.0),
+        low: Vec.filled(groups, 0.0),
+        close: Vec.filled(groups, 0.0),
+        has_px: Vec.filled(groups, false),
+        vf: Vec.filled(groups, 0.0),
+        vi: Vec.filled(groups, 0i64),
+        has_v: Vec.filled(groups, false),
+        cnt: Vec.filled(groups, 0i64),
+        o_bucket: Vec.new(),
+        o_gid: Vec.new(),
+        o_open: Vec.new(),
+        o_high: Vec.new(),
+        o_low: Vec.new(),
+        o_close: Vec.new(),
+        o_px_ok: Vec.new(),
+        o_vf: Vec.new(),
+        o_vi: Vec.new(),
+        o_v_ok: Vec.new(),
+        o_cnt: Vec.new(),
+        overflow: false,
+    }
+}
+
+priv fn flush_bar(mut st: BarState, g: u64) {
+    st.o_bucket.push(st.cur[g])
+    st.o_gid.push(g.to_u32())
+    st.o_open.push(st.open[g])
+    st.o_high.push(st.high[g])
+    st.o_low.push(st.low[g])
+    st.o_close.push(st.close[g])
+    st.o_px_ok.push(st.has_px[g])
+    st.o_vf.push(st.vf[g])
+    st.o_vi.push(st.vi[g])
+    st.o_v_ok.push(st.has_v[g])
+    st.o_cnt.push(st.cnt[g])
+}
+
+priv fn start_bar(mut st: BarState, g: u64, b: i64) {
+    st.active[g] = true
+    st.cur[g] = b
+    st.has_px[g] = false
+    st.has_v[g] = false
+    st.vf[g] = 0.0
+    st.vi[g] = 0
+    st.cnt[g] = 0
+    st.open[g] = 0.0
+    st.high[g] = 0.0
+    st.low[g] = 0.0
+    st.close[g] = 0.0
+}
+
+/// One pass over rows in time order (within each group). `gids` empty means a single group.
+priv fn bar_pass(ts: [i64], tvalid: Option<NullBitmap>, w: i64, px: [f64], kind: VolKind, vf: [f64], vi: [i64], vvalid: Option<NullBitmap>, gids: [u32], groups: u64) -> BarState {
+    let st = new_state(groups)
+    let n: u64 = ts.len()
+    let keyed: bool = gids.len() > 0
+    let has_tnull: bool = tvalid.is_some()
+    for i in 0..n {
+        if has_tnull && tvalid is .Some(tb) && tb.is_null(i) {
+            continue
+        }
+        let b: i64 = bucket_start(ts[i], w)
+        let g: u64 = if keyed { gids[i].to_u64() } else { 0 }
+        if !st.active[g] || st.cur[g] != b {
+            if st.active[g] {
+                flush_bar(mut st, g)
+            }
+            start_bar(mut st, g, b)
+        }
+        st.cnt[g] += 1
+        let p: f64 = px[i]
+        if !p.is_nan() {
+            if st.has_px[g] {
+                if p > st.high[g] {
+                    st.high[g] = p
+                }
+                if p < st.low[g] {
+                    st.low[g] = p
+                }
+            } else {
+                st.open[g] = p
+                st.high[g] = p
+                st.low[g] = p
+                st.has_px[g] = true
+            }
+            st.close[g] = p
+        }
+        match kind {
+            .NoVolume => {},
+            .Float => {
+                let v: f64 = vf[i]
+                if !v.is_nan() {
+                    st.vf[g] += v
+                    st.has_v[g] = true
+                }
+            },
+            .Int => {
+                let ok: bool = match vvalid {
+                    .Some(vb) => vb.is_valid(i),
+                    .None => true,
+                }
+                if ok {
+                    let a: i64 = st.vi[g]
+                    let x: i64 = vi[i]
+                    let s: i64 = a.wrapping_add(x)
+                    if ((a ^ s) & (x ^ s)) < 0 {
+                        st.overflow = true
+                    }
+                    st.vi[g] = s
+                    st.has_v[g] = true
+                }
+            },
+        }
+    }
+    for g in 0..groups {
+        if st.active[g] {
+            flush_bar(mut st, g)
+        }
+    }
+    st
+}
+
+/// OHLCV bars of `t` (see [[BarsOptions]]). Output columns: `bucket` (typed like the time
+/// column), the `by` key (when given), `open`, `high`, `low`, `close` (`Float64`), `volume`
+/// (when given; `Int64` for an `Int64` volume column, else `Float64`), and `count` (`Int64`).
+/// Rows are ordered by bucket, then key (integers ascending, strings bytewise, null last).
+pub fn bars(move t: Table, opts: BarsOptions) -> Table fails { BtsError } {
+    let ts_type: ColType = t.col(opts.ts)?.col_type()
+    let _ = time_values(t.col(opts.ts)?)?
+    let w: i64 = parse_every(opts.every, ts_type)?
+    let no_groups: Vec<u32> = []
+    let keyed: bool = !opts.by.is_empty()
+    // Order check: global without a key, per key with one.
+    let grouping: Option<Grouping> = if keyed { .Some(KeyIndex.build(t.col(opts.by)?, true)?) } else { .None }
+    let bad: Option<u64> = {
+        let c = t.col(opts.ts)?
+        match grouping {
+            .Some(gr) => first_unsorted_in_groups(time_values(c)?.view_of(), c.validity, gr.gids, gr.index.len()),
+            .None => first_unsorted(time_values(c)?.view_of(), c.validity),
+        }
+    }
+    if bad is .Some(row) {
+        if !opts.sort {
+            let e: BtsError = match grouping {
+                .Some(gr) => unsorted_error("input", t.col(opts.ts)?, row, gr.gids, gr.index.describe(t.col(opts.by)?, gr.gids[row])),
+                .None => unsorted_error("input", t.col(opts.ts)?, row, no_groups, ""),
+            }
+            fail e
+        }
+        t = Table.sorted_by_time(move t, opts.ts)?
+        if keyed {
+            grouping = .Some(KeyIndex.build(t.col(opts.by)?, true)?)
+        }
+    }
+    let px: Vec<f64> = numeric_as_f64(t.col(opts.price)?)?
+    let kind: VolKind = .NoVolume
+    let vf: Vec<f64> = []
+    let vi: Vec<i64> = []
+    let vvalid: Option<NullBitmap> = .None
+    if !opts.volume.is_empty() {
+        let vc = t.col(opts.volume)?
+        match vc.data {
+            .Int64 { v } => {
+                kind = .Int
+                vi = v.clone()
+                vvalid = vc.validity.clone()
+            },
+            .Float64 { .. } => {
+                kind = .Float
+                vf = numeric_as_f64(vc)?
+            },
+            .Timestamp { .. } | .Utf8 { .. } => fail BtsError.Unsupported { msg: "volume column '${vc.name}' is ${vc.col_type().label()}; it must be numeric (f64 or i64)" },
+        }
+    }
+    let tc = t.col(opts.ts)?
+    let st: BarState = match grouping {
+        .Some(gr) => bar_pass(time_values(tc)?.view_of(), tc.validity, w, px, kind, vf, vi, vvalid, gr.gids, gr.index.len()),
+        .None => bar_pass(time_values(tc)?.view_of(), tc.validity, w, px, kind, vf, vi, vvalid, no_groups, 1),
+    }
+    if st.overflow {
+        fail BtsError.Invalid { msg: "integer overflow summing volume column '${opts.volume}'" }
+    }
+    let bucket_col: Column = match ts_type {
+        .Timestamp { unit } => Column.from_timestamps("bucket", st.o_bucket.clone(), unit),
+        .Int64 | .Float64 | .Utf8 => Column.from_i64("bucket", st.o_bucket.clone()),
+    }
+    let cols: Vec<Column> = [bucket_col]
+    if grouping is .Some(gr) {
+        cols.push(gr.index.key_column(t.col(opts.by)?, st.o_gid, opts.by))
+    }
+    let px_ok: Option<NullBitmap> = NullBitmap.from_flags(st.o_px_ok)
+    cols.push(Column.from_f64("open", st.o_open.clone()).with_validity(px_ok.clone())?)
+    cols.push(Column.from_f64("high", st.o_high.clone()).with_validity(px_ok.clone())?)
+    cols.push(Column.from_f64("low", st.o_low.clone()).with_validity(px_ok.clone())?)
+    cols.push(Column.from_f64("close", st.o_close.clone()).with_validity(px_ok.clone())?)
+    match kind {
+        .NoVolume => {},
+        .Float => cols.push(Column.from_f64("volume", st.o_vf.clone()).with_validity(NullBitmap.from_flags(st.o_v_ok))?),
+        .Int => cols.push(Column.from_i64("volume", st.o_vi.clone()).with_validity(NullBitmap.from_flags(st.o_v_ok))?),
+    }
+    cols.push(Column.from_i64("count", st.o_cnt.clone()))
+    let out = Table.from_columns(move cols)?
+    match grouping {
+        .Some(gr) => {
+            let ranks: Vec<u32> = group_ranks(gr.index.sorted_groups(t.col(opts.by)?))
+            let perm: Vec<u64> = [i for i in 0..st.o_bucket.len()]
+            let bk = st.o_bucket
+            let gd = st.o_gid
+            perm.sort_by { a, b =>
+                let c: Ordering = bk[a].cmp(bk[b])
+                if c == .Equal { ranks[gd[a].to_u64()].cmp(ranks[gd[b].to_u64()]) } else { c }
+            }
+            if is_identity(perm) { out } else { out.take(perm) }
+        },
+        .None => out,
+    }
+}

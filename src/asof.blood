@@ -1,0 +1,307 @@
+/// Backward as-of join: for each left row, the last right row whose timestamp is `<=` the left
+/// timestamp (optionally within the same key). On duplicate right timestamps the LAST such row
+/// wins (`searchsorted(side='right') - 1`). Null timestamps and null keys never match.
+///
+/// Kernels (all O(N + M) on sorted input):
+/// - [[asof_indices]]: two-pointer merge.
+/// - [[asof_indices_by]]: one global merge in timestamp order, remembering the last right row
+///   per key (inputs sorted by timestamp globally, keys interleaved).
+/// - [[asof_indices_grouped]]: right rows bucketed per key plus one cursor per key (inputs
+///   sorted by timestamp within each key, e.g. grouped by key).
+namespace bts
+
+/// What [[asof_join]] joins on and returns.
+pub struct AsofOptions {
+    /// Left time column (`Timestamp` or `Int64`).
+    pub on: str
+    /// Right time column; empty means the same name as `on`.
+    pub right_on: str = ""
+    /// Key column present on both sides (`Int64`, `Timestamp`, or `Utf8`); empty for none.
+    pub by: str = ""
+    /// Left columns to return, in order; empty returns every left column.
+    pub left_cols: Vec<str> = []
+    /// Right columns to return, in order; empty returns every right column except `by`.
+    pub right_cols: Vec<str> = []
+    /// Sort unsorted inputs (stably, by time) instead of failing.
+    pub sort: bool = false
+    /// Appended to a right column name that collides with an output column.
+    pub suffix: str = "_right"
+}
+
+/// Right non-null rows compacted: their timestamps and original row numbers.
+priv struct Compacted {
+    priv ts: Vec<i64>,
+    priv rows: Vec<u64>,
+}
+
+priv fn compact_valid(v: [i64], bm: NullBitmap) -> Compacted {
+    let ts: Vec<i64> = Vec.with_capacity(v.len())
+    let rows: Vec<u64> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        if bm.is_valid(i) {
+            ts.push(v[i])
+            rows.push(i)
+        }
+    }
+    Compacted { ts: move ts, rows: move rows }
+}
+
+/// Two-pointer merge over non-null right timestamps `rts` (sorted): index of the last
+/// `rts[j] <= lts[i]` per left row, `-1` when none or when the left row is null.
+priv fn merge_plain(lts: [i64], lvalid: Option<NullBitmap>, rts: [i64]) -> Vec<i64> {
+    let n: u64 = lts.len()
+    let m: u64 = rts.len()
+    let out: Vec<i64> = Vec.filled(n, -1i64)
+    let j: u64 = 0
+    match lvalid {
+        .None => {
+            for i in 0..n {
+                let t: i64 = lts[i]
+                while j < m && rts[j] <= t {
+                    j += 1
+                }
+                out[i] = j.to_i64() - 1
+            }
+        },
+        .Some(bm) => {
+            for i in 0..n {
+                if bm.is_valid(i) {
+                    let t: i64 = lts[i]
+                    while j < m && rts[j] <= t {
+                        j += 1
+                    }
+                    out[i] = j.to_i64() - 1
+                }
+            }
+        },
+    }
+    out
+}
+
+/// Replace compacted indices by original row numbers.
+priv fn uncompact(mut idx: Vec<i64>, rows: [u64]) {
+    for k in mut idx {
+        if k >= 0 {
+            k = rows[k.to_u64()].to_i64()
+        }
+    }
+}
+
+/// Backward as-of match without keys. Both sides' non-null timestamps must be non-decreasing.
+/// Returns, per left row, the matching right row or `-1`.
+pub fn asof_indices(lts: [i64], lvalid: Option<NullBitmap>, rts: [i64], rvalid: Option<NullBitmap>) -> Vec<i64> {
+    match rvalid {
+        .None => merge_plain(lts, lvalid, rts),
+        .Some(bm) => {
+            let c = compact_valid(rts, bm)
+            let idx = merge_plain(lts, lvalid, c.ts)
+            uncompact(mut idx, c.rows)
+            idx
+        },
+    }
+}
+
+/// Global merge with keys: `lg`/`rg` are group ids (`NO_GROUP` never matches). Both sides'
+/// non-null timestamps must be non-decreasing globally (keys may interleave).
+pub fn asof_indices_by(lts: [i64], lvalid: Option<NullBitmap>, lg: [u32], rts: [i64], rvalid: Option<NullBitmap>, rg: [u32], groups: u64) -> Vec<i64> {
+    let n: u64 = lts.len()
+    let m: u64 = rts.len()
+    let last: Vec<i64> = Vec.filled(groups, -1i64)
+    let out: Vec<i64> = Vec.filled(n, -1i64)
+    let has_lnull: bool = lvalid.is_some()
+    let has_rnull: bool = rvalid.is_some()
+    let j: u64 = 0
+    for i in 0..n {
+        let g: u32 = lg[i]
+        if g == NO_GROUP {
+            continue
+        }
+        if has_lnull && lvalid is .Some(lb) && lb.is_null(i) {
+            continue
+        }
+        let t: i64 = lts[i]
+        // Null right slots hold 0, so they are skipped without comparing.
+        while j < m {
+            if has_rnull && rvalid is .Some(rb) && rb.is_null(j) {
+                j += 1
+                continue
+            }
+            if rts[j] > t {
+                break
+            }
+            let rgj: u32 = rg[j]
+            if rgj != NO_GROUP {
+                last[rgj.to_u64()] = j.to_i64()
+            }
+            j += 1
+        }
+        out[i] = last[g.to_u64()]
+    }
+    out
+}
+
+/// Per-key merge: right rows are bucketed by group (stable counting sort) and each group keeps
+/// its own cursor. Only needs non-null timestamps non-decreasing within each key on each side.
+pub fn asof_indices_grouped(lts: [i64], lvalid: Option<NullBitmap>, lg: [u32], rts: [i64], rvalid: Option<NullBitmap>, rg: [u32], groups: u64) -> Vec<i64> {
+    let n: u64 = lts.len()
+    let m: u64 = rts.len()
+    let has_lnull: bool = lvalid.is_some()
+    let has_rnull: bool = rvalid.is_some()
+    // Bucket boundaries: group g's right rows are rrows[start[g]..start[g + 1]].
+    let start: Vec<u64> = Vec.filled(groups + 1, 0u64)
+    for j in 0..m {
+        let g: u32 = rg[j]
+        if g == NO_GROUP {
+            continue
+        }
+        if has_rnull && rvalid is .Some(rb) && rb.is_null(j) {
+            continue
+        }
+        start[g.to_u64() + 1] += 1
+    }
+    for g in 0..groups {
+        start[g + 1] += start[g]
+    }
+    let cursor: Vec<u64> = start.clone()
+    let rrows: Vec<u64> = Vec.filled(start[groups], 0u64)
+    let rvals: Vec<i64> = Vec.filled(start[groups], 0i64)
+    for j in 0..m {
+        let g: u32 = rg[j]
+        if g == NO_GROUP {
+            continue
+        }
+        if has_rnull && rvalid is .Some(rb) && rb.is_null(j) {
+            continue
+        }
+        let p: u64 = cursor[g.to_u64()]
+        rrows[p] = j
+        rvals[p] = rts[j]
+        cursor[g.to_u64()] = p + 1
+    }
+    // Reuse `cursor` as each group's merge position.
+    for g in 0..groups {
+        cursor[g] = start[g]
+    }
+    let out: Vec<i64> = Vec.filled(n, -1i64)
+    for i in 0..n {
+        let g: u32 = lg[i]
+        if g == NO_GROUP {
+            continue
+        }
+        if has_lnull && lvalid is .Some(lb) && lb.is_null(i) {
+            continue
+        }
+        let gi: u64 = g.to_u64()
+        let t: i64 = lts[i]
+        let p: u64 = cursor[gi]
+        let end: u64 = start[gi + 1]
+        while p < end && rvals[p] <= t {
+            p += 1
+        }
+        cursor[gi] = p
+        if p > start[gi] {
+            out[i] = rrows[p - 1].to_i64()
+        }
+    }
+    out
+}
+
+/// Fail unless both time columns are timestamps of the same unit, or both `Int64`.
+priv fn check_time_types(l: Column, r: Column) fails { BtsError } {
+    let _ = time_values(l)?
+    let _ = time_values(r)?
+    if l.col_type() != r.col_type() {
+        fail BtsError.Invalid { msg: "time columns differ in type: left '${l.name}' is ${l.col_type().label()}, right '${r.name}' is ${r.col_type().label()}" }
+    }
+}
+
+/// First out-of-order row of the time column `ts` (non-null values must not decrease).
+priv fn unsorted_row(t: Table, ts: str) -> Option<u64> fails { BtsError } {
+    let c = t.col(ts)?
+    first_unsorted(time_values(c)?.view_of(), c.validity)
+}
+
+/// First row out of order within its key (`gids`), for the time column `ts`.
+priv fn unsorted_row_in_groups(t: Table, ts: str, gids: [u32], groups: u64) -> Option<u64> fails { BtsError } {
+    let c = t.col(ts)?
+    first_unsorted_in_groups(time_values(c)?.view_of(), c.validity, gids, groups)
+}
+
+/// Backward as-of join of `left` and `right` (see [[AsofOptions]]). Output: the selected left
+/// columns (one row per left row, in left order — sorted order when `sort` reordered it), then
+/// the selected right columns of each row's match (null when there is none).
+pub fn asof_join(move left: Table, move right: Table, opts: AsofOptions) -> Table fails { BtsError } {
+    let right_on: str = if opts.right_on.is_empty() { opts.on.clone() } else { opts.right_on.clone() }
+    check_time_types(left.col(opts.on)?, right.col(right_on)?)?
+    let no_groups: Vec<u32> = []
+    let idx: Vec<i64> = if opts.by.is_empty() {
+        if unsorted_row(left, opts.on)? is .Some(row) {
+            if !opts.sort {
+                fail unsorted_error("left", left.col(opts.on)?, row, no_groups, "")
+            }
+            left = Table.sorted_by_time(move left, opts.on)?
+        }
+        if unsorted_row(right, right_on)? is .Some(row) {
+            if !opts.sort {
+                fail unsorted_error("right", right.col(right_on)?, row, no_groups, "")
+            }
+            right = Table.sorted_by_time(move right, right_on)?
+        }
+        let lc = left.col(opts.on)?
+        let rc = right.col(right_on)?
+        asof_indices(time_values(lc)?.view_of(), lc.validity, time_values(rc)?.view_of(), rc.validity)
+    } else {
+        let rg = KeyIndex.build(right.col(opts.by)?, false)?
+        let groups: u64 = rg.index.len()
+        let rbad: Option<u64> = unsorted_row_in_groups(right, right_on, rg.gids, groups)?
+        if rbad is .Some(row) {
+            if !opts.sort {
+                let key: str = rg.index.describe(right.col(opts.by)?, rg.gids[row])
+                fail unsorted_error("right", right.col(right_on)?, row, rg.gids, key)
+            }
+            right = Table.sorted_by_time(move right, right_on)?
+            rg = KeyIndex.build(right.col(opts.by)?, false)?
+        }
+        let lg: Vec<u32> = rg.index.probe(right.col(opts.by)?, left.col(opts.by)?)?
+        let lbad: Option<u64> = unsorted_row_in_groups(left, opts.on, lg, groups)?
+        if lbad is .Some(row) {
+            if !opts.sort {
+                let key: str = rg.index.describe(right.col(opts.by)?, lg[row])
+                fail unsorted_error("left", left.col(opts.on)?, row, lg, key)
+            }
+            left = Table.sorted_by_time(move left, opts.on)?
+            lg = rg.index.probe(right.col(opts.by)?, left.col(opts.by)?)?
+        }
+        let lc = left.col(opts.on)?
+        let rc = right.col(right_on)?
+        let lts: [i64] = time_values(lc)?.view_of()
+        let rts: [i64] = time_values(rc)?.view_of()
+        if first_unsorted(lts, lc.validity).is_none() && first_unsorted(rts, rc.validity).is_none() {
+            asof_indices_by(lts, lc.validity, lg, rts, rc.validity, rg.gids, groups)
+        } else {
+            asof_indices_grouped(lts, lc.validity, lg, rts, rc.validity, rg.gids, groups)
+        }
+    }
+    let lnames: Vec<str> = if opts.left_cols.is_empty() { left.names() } else { opts.left_cols.clone() }
+    let rnames: Vec<str> = if opts.right_cols.is_empty() {
+        let all: Vec<str> = Vec.new()
+        for nm in move right.names() {
+            if nm != opts.by {
+                all.push(nm)
+            }
+        }
+        all
+    } else {
+        opts.right_cols.clone()
+    }
+    let out = Table.select(move left, lnames)?
+    for rn in rnames {
+        let c = right.col(rn)?.take_or_null(idx)
+        let name: str = rn.clone()
+        while out.col_index(name).is_some() {
+            name = "$name${opts.suffix}"
+        }
+        out.push_column(Column { name: name, ..c })?
+    }
+    out
+}

@@ -1,0 +1,199 @@
+/// Hash group-by: `sum`, `count`, `mean`, `min`, `max` of one numeric column per key.
+///
+/// Keys (`Int64`, `Timestamp`, or `Utf8`) are interned by [[KeyIndex]] — string keys are hashed
+/// and compared in place, with no per-row allocation. Null keys form their own group. Null and
+/// NaN values are skipped; `count` counts the remaining values (SQL `COUNT(col)`), and a group
+/// with none has null `sum`/`mean`/`min`/`max` and `count` 0. Output groups are sorted by key
+/// (integers ascending, strings bytewise), the null group last.
+namespace bts
+
+/// A group-by aggregate.
+@derive(Copy, Eq, Show)
+pub enum AggOp {
+    Sum,
+    Count,
+    Mean,
+    Min,
+    Max,
+}
+
+/// `sum`, `count`, `mean`, `min`, `max`.
+pub fn AggOp.label(op: AggOp) -> str {
+    match op {
+        .Sum => "sum",
+        .Count => "count",
+        .Mean => "mean",
+        .Min => "min",
+        .Max => "max",
+    }
+}
+
+/// Parse a comma-separated list of aggregates (`sum,count,mean,min,max`).
+pub fn parse_agg_ops(s: str) -> Vec<AggOp> fails { BtsError } {
+    let out: Vec<AggOp> = Vec.new()
+    for part in s.split(",") {
+        let p: str = part.trim()
+        let op: AggOp = if p == "sum" { .Sum }
+            else if p == "count" { .Count }
+            else if p == "mean" { .Mean }
+            else if p == "min" { .Min }
+            else if p == "max" { .Max }
+            else { fail BtsError.Usage { msg: "unknown aggregate '$p' (expected sum, count, mean, min, max)" } }
+        if out.contains(op) {
+            fail BtsError.Usage { msg: "aggregate '$p' listed twice" }
+        }
+        out.push(op)
+    }
+    if out.is_empty() {
+        fail BtsError.Usage { msg: "--ops needs at least one of sum, count, mean, min, max" }
+    }
+    out
+}
+
+/// What [[group_by]] computes.
+pub struct GroupByOptions {
+    /// Key column (`Int64`, `Timestamp`, or `Utf8`).
+    pub by: str
+    /// Value column (`Float64` or `Int64`).
+    pub col: str
+    /// Aggregates, in output order.
+    pub ops: Vec<AggOp>
+}
+
+/// Per-group accumulators (one slot per group id).
+priv struct Accum {
+    priv cnt: Vec<i64>,
+    priv fsum: Vec<f64>,
+    priv isum: Vec<i64>,
+    priv fmin: Vec<f64>,
+    priv fmax: Vec<f64>,
+    priv imin: Vec<i64>,
+    priv imax: Vec<i64>,
+    priv overflow: bool,
+}
+
+priv fn new_accum(groups: u64) -> Accum {
+    Accum {
+        cnt: Vec.filled(groups, 0i64),
+        fsum: Vec.filled(groups, 0.0),
+        isum: Vec.filled(groups, 0i64),
+        fmin: Vec.filled(groups, std.f64.INFINITY),
+        fmax: Vec.filled(groups, std.f64.NEG_INFINITY),
+        imin: Vec.filled(groups, std.i64.MAX),
+        imax: Vec.filled(groups, std.i64.MIN),
+        overflow: false,
+    }
+}
+
+priv fn accumulate_f64(mut acc: Accum, gids: [u32], v: [f64], validity: Option<NullBitmap>) {
+    let has_nulls: bool = validity.is_some()
+    for i in 0..v.len() {
+        if has_nulls && validity is .Some(bm) && bm.is_null(i) {
+            continue
+        }
+        let x: f64 = v[i]
+        if x.is_nan() {
+            continue
+        }
+        let g: u64 = gids[i].to_u64()
+        acc.cnt[g] += 1
+        acc.fsum[g] += x
+        if x < acc.fmin[g] {
+            acc.fmin[g] = x
+        }
+        if x > acc.fmax[g] {
+            acc.fmax[g] = x
+        }
+    }
+}
+
+priv fn accumulate_i64(mut acc: Accum, gids: [u32], v: [i64], validity: Option<NullBitmap>) {
+    let has_nulls: bool = validity.is_some()
+    for i in 0..v.len() {
+        if has_nulls && validity is .Some(bm) && bm.is_null(i) {
+            continue
+        }
+        let x: i64 = v[i]
+        let g: u64 = gids[i].to_u64()
+        acc.cnt[g] += 1
+        let a: i64 = acc.isum[g]
+        let s: i64 = a.wrapping_add(x)
+        if ((a ^ s) & (x ^ s)) < 0 {
+            acc.overflow = true
+        }
+        acc.isum[g] = s
+        acc.fsum[g] += x.to_f64()
+        if x < acc.imin[g] {
+            acc.imin[g] = x
+        }
+        if x > acc.imax[g] {
+            acc.imax[g] = x
+        }
+    }
+}
+
+/// Group `t` by `opts.by` and aggregate `opts.col`. Output: the key column, then one column
+/// `<col>_<op>` per op (`sum`/`min`/`max` keep the value type, `mean` is `Float64`, `count` is
+/// `Int64`), one row per distinct key in key order (null key last).
+pub fn group_by(t: Table, opts: GroupByOptions) -> Table fails { BtsError } {
+    if opts.ops.is_empty() {
+        fail BtsError.Invalid { msg: "group-by needs at least one aggregate" }
+    }
+    let kc = t.col(opts.by)?
+    let vc = t.col(opts.col)?
+    let gr = KeyIndex.build(kc, true)?
+    let groups: u64 = gr.index.len()
+    let acc = new_accum(groups)
+    let is_int: bool = match vc.data {
+        .Float64 { v } => {
+            accumulate_f64(mut acc, gr.gids, v, vc.validity)
+            false
+        },
+        .Int64 { v } => {
+            accumulate_i64(mut acc, gr.gids, v, vc.validity)
+            true
+        },
+        .Timestamp { .. } | .Utf8 { .. } => fail BtsError.Unsupported { msg: "value column '${vc.name}' is ${vc.col_type().label()}; it must be numeric (f64 or i64)" },
+    }
+    if is_int && acc.overflow && opts.ops.contains(.Sum) {
+        fail BtsError.Invalid { msg: "integer overflow in sum of '${opts.col}'; cast it to f64 first" }
+    }
+    let order: Vec<u32> = gr.index.sorted_groups(kc)
+    let k: u64 = order.len()
+    let nonempty: Vec<bool> = [acc.cnt[g.to_u64()] > 0 for g in order]
+    let out = Table.new()
+    out.push_column(gr.index.key_column(kc, order, opts.by))?
+    for op in opts.ops {
+        let name: str = "${opts.col}_${op.label()}"
+        let c: Column = match op {
+            .Count => Column.from_i64(name, [acc.cnt[g.to_u64()] for g in order]),
+            .Mean => {
+                let vals: Vec<f64> = Vec.with_capacity(k)
+                for g in order {
+                    let gi: u64 = g.to_u64()
+                    let n: i64 = acc.cnt[gi]
+                    let s: f64 = if is_int && !acc.overflow { acc.isum[gi].to_f64() } else { acc.fsum[gi] }
+                    vals.push(if n > 0 { s / n.to_f64() } else { 0.0 })
+                }
+                Column.from_f64(name, move vals).with_validity(NullBitmap.from_flags(nonempty))?
+            },
+            .Sum => if is_int {
+                Column.from_i64(name, [acc.isum[g.to_u64()] for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
+            } else {
+                Column.from_f64(name, [acc.fsum[g.to_u64()] for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
+            },
+            .Min => if is_int {
+                Column.from_i64(name, [if acc.cnt[g.to_u64()] > 0 { acc.imin[g.to_u64()] } else { 0 } for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
+            } else {
+                Column.from_f64(name, [if acc.cnt[g.to_u64()] > 0 { acc.fmin[g.to_u64()] } else { 0.0 } for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
+            },
+            .Max => if is_int {
+                Column.from_i64(name, [if acc.cnt[g.to_u64()] > 0 { acc.imax[g.to_u64()] } else { 0 } for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
+            } else {
+                Column.from_f64(name, [if acc.cnt[g.to_u64()] > 0 { acc.fmax[g.to_u64()] } else { 0.0 } for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
+            },
+        }
+        out.push_column(move c)?
+    }
+    out
+}

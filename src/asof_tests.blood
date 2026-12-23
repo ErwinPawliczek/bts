@@ -1,0 +1,145 @@
+/// As-of join tests: kernels, duplicates, nulls, keys, empty inputs, unsorted rejection/--sort.
+namespace bts
+
+priv fn ts_col(name: str, vals: [i64]) -> Column {
+    Column.from_timestamps(name, vals.to_vec(), .Us)
+}
+
+priv fn ts_col_nulls(name: str, vals: [i64], valid: [bool]) -> Column fails { BtsError } {
+    Column.from_timestamps(name, vals.to_vec(), .Us).with_validity(NullBitmap.from_flags(valid))?
+}
+
+priv fn table_csv(t: Table) -> str {
+    let out = std.bytes.Bytes.new()
+    write_csv(t, CsvWriteOptions.default(), mut out)
+    out.into_str_lossy()
+}
+
+priv fn expect_unsorted(r: Result<Table, BtsError>, needle: str) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(e) => e.message().contains(needle) && e is .Unsorted { .. },
+    }
+}
+
+test "asof kernel picks the last duplicate right row" {
+    let l: Vec<i64> = [0, 5, 10, 11, 20]
+    let r: Vec<i64> = [1, 5, 5, 5, 11, 30]
+    let idx = asof_indices(l, .None, r, .None)
+    assert idx == [-1, 3, 3, 4, 4]
+}
+
+test "asof kernel empty sides" {
+    let e: Vec<i64> = []
+    let r: Vec<i64> = [1, 2]
+    assert asof_indices(e, .None, r, .None).len() == 0
+    assert asof_indices(r, .None, e, .None) == [-1, -1]
+}
+
+test "asof kernel skips null timestamps on both sides" {
+    let l = ts_col_nulls("t", [5, 0, 7], [true, false, true])?
+    // Null right slot holds 0 between 3 and 6: it must neither match nor stop the cursor.
+    let r = ts_col_nulls("t", [3, 0, 6, 0], [true, false, true, false])?
+    let idx = asof_indices(time_values(l)?.view_of(), l.validity, time_values(r)?.view_of(), r.validity)
+    assert idx == [0, -1, 2]
+}
+
+test "asof kernel with negative timestamps and right null slot" {
+    let l: Vec<i64> = [-10, -5]
+    let r = ts_col_nulls("t", [-20, 0, -6], [true, false, true])?
+    let idx = asof_indices(l, .None, time_values(r)?.view_of(), r.validity)
+    assert idx == [0, 2]
+}
+
+test "asof by key global and grouped kernels agree" {
+    let lts: Vec<i64> = [1, 2, 3, 4, 5, 6]
+    let lg: Vec<u32> = [0, 1, 0, 1, NO_GROUP, 0]
+    let rts: Vec<i64> = [1, 1, 2, 4, 4, 9]
+    let rg: Vec<u32> = [1, 0, 0, 1, 1, 0]
+    let a = asof_indices_by(lts, .None, lg, rts, .None, rg, 2)
+    let b = asof_indices_grouped(lts, .None, lg, rts, .None, rg, 2)
+    assert a == [1, 0, 2, 4, -1, 2]
+    assert a == b
+}
+
+test "asof join without by returns left rows with matched right columns" {
+    let left = Table.from_columns([ts_col("ts", [1, 5, 9]), Column.from_i64("id", [10, 20, 30])])?
+    let right = Table.from_columns([ts_col("ts", [0, 5, 5, 8]), Column.from_f64("px", [1.0, 2.0, 2.5, 3.0])])?
+    let out = asof_join(move left, move right, AsofOptions { on: "ts" })?
+    assert out.names() == ["ts", "id", "ts_right", "px"]
+    assert table_csv(out) == "ts,id,ts_right,px\n1970-01-01T00:00:00.000001,10,1970-01-01T00:00:00.000000,1.0\n1970-01-01T00:00:00.000005,20,1970-01-01T00:00:00.000005,2.5\n1970-01-01T00:00:00.000009,30,1970-01-01T00:00:00.000008,3.0\n"
+}
+
+test "asof join by string key with unmatched and null keys" {
+    let left = Table.from_columns([
+        ts_col("ts", [1, 2, 3, 4]),
+        Column.from_strings("sym", strings(["A", "B", "C", ""])).with_validity(NullBitmap.from_flags([true, true, true, false]))?,
+    ])?
+    let right = Table.from_columns([
+        ts_col("ts", [0, 1, 2]),
+        Column.from_strings("sym", strings(["B", "A", ""])).with_validity(NullBitmap.from_flags([true, true, false]))?,
+        Column.from_i64("q", [7, 8, 9]),
+    ])?
+    let out = asof_join(move left, move right, AsofOptions { on: "ts", by: "sym", right_cols: ["q"] })?
+    assert out.names() == ["ts", "sym", "q"]
+    let q = out.col("q")?
+    assert !q.is_null(0) && !q.is_null(1)
+    assert q.is_null(2) && q.is_null(3)
+    if q.data is .Int64 { v } {
+        assert v[0] == 8
+        assert v[1] == 7
+    }
+}
+
+test "asof join by key accepts input grouped by key" {
+    // Sorted per key but not globally: the grouped kernel handles it without --sort.
+    let left = Table.from_columns([ts_col("ts", [5, 9, 1, 3]), Column.from_i64("k", [1, 1, 2, 2])])?
+    let right = Table.from_columns([ts_col("ts", [4, 8, 0, 2]), Column.from_i64("k", [1, 1, 2, 2]), Column.from_i64("v", [40, 80, 0, 20])])?
+    let out = asof_join(move left, move right, AsofOptions { on: "ts", by: "k", right_cols: ["v"] })?
+    let v = out.col("v")?
+    if v.data is .Int64 { v: vals } {
+        assert vals == [40, 80, 0, 20]
+    }
+}
+
+test "asof join rejects unsorted left and right inputs naming side and row" {
+    let l = Table.from_columns([ts_col("ts", [1, 5, 3])])?
+    assert expect_unsorted(try asof_join(move l, Table.from_columns([ts_col("ts", [1])])?, AsofOptions { on: "ts" }), "left input is not sorted by 'ts': row 2")
+    let r = Table.from_columns([ts_col("ts", [4, 2])])?
+    assert expect_unsorted(try asof_join(Table.from_columns([ts_col("ts", [1])])?, move r, AsofOptions { on: "ts" }), "right input is not sorted by 'ts': row 1")
+}
+
+test "asof join by key rejects unsorted rows within a key" {
+    let left = Table.from_columns([ts_col("ts", [1, 2]), Column.from_i64("k", [1, 1])])?
+    let right = Table.from_columns([ts_col("ts", [5, 1, 3]), Column.from_i64("k", [1, 2, 1])])?
+    assert expect_unsorted(try asof_join(move left, move right, AsofOptions { on: "ts", by: "k" }), "within key 1: row 2")
+}
+
+test "asof join sort flag sorts stably before joining" {
+    let left = Table.from_columns([ts_col("ts", [9, 1, 5]), Column.from_i64("id", [3, 1, 2])])?
+    let right = Table.from_columns([ts_col("ts", [5, 0, 5]), Column.from_i64("v", [50, 0, 51])])?
+    let out = asof_join(move left, move right, AsofOptions { on: "ts", sort: true, right_cols: ["v"] })?
+    assert out.col("id")?.data == ColumnData.Int64 { v: [1, 2, 3] }
+    // Duplicate right ts 5: stable sort keeps 50 before 51, so the last match is 51.
+    assert out.col("v")?.data == ColumnData.Int64 { v: [0, 51, 51] }
+}
+
+test "asof join with empty and one row inputs" {
+    let e1 = Table.from_columns([ts_col("ts", []), Column.from_i64("id", [])])?
+    let r1 = Table.from_columns([ts_col("ts", [3]), Column.from_i64("v", [1])])?
+    let out = asof_join(move e1, move r1, AsofOptions { on: "ts" })?
+    assert out.num_rows() == 0
+    assert out.names() == ["ts", "id", "ts_right", "v"]
+    let l1 = Table.from_columns([ts_col("ts", [3])])?
+    let e2 = Table.from_columns([ts_col("ts", []), Column.from_i64("v", [])])?
+    let out2 = asof_join(move l1, move e2, AsofOptions { on: "ts" })?
+    assert out2.num_rows() == 1
+    assert out2.col("v")?.is_null(0)
+}
+
+test "asof join rejects mismatched time units" {
+    let left = Table.from_columns([Column.from_timestamps("ts", [1], .Ms)])?
+    let right = Table.from_columns([Column.from_timestamps("ts", [1], .Us)])?
+    let r = try asof_join(move left, move right, AsofOptions { on: "ts" })
+    assert r.is_err()
+}
