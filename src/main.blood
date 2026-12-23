@@ -20,14 +20,16 @@ commands:
 Run 'bts COMMAND --help' for a command's options.
 
 FILE is Parquet (detected by its PAR1 magic) or CSV/TSV (anything else; .tsv defaults to tabs).
+FILE '-' reads standard input (for asof, only one of LEFT and RIGHT).
 
 common options:
   --format FMT     table (default) or csv
-  -o PATH          write CSV to PATH instead of stdout (implies --format csv)
+  -o PATH          write CSV to PATH instead of stdout (implies --format csv); PATH may be
+                   '-' (stdout), /dev/null, a FIFO; a .tsv PATH is written tab-separated
   --sort           sort unsorted input stably by time instead of failing (asof, bars, rolling)
 
 CSV options:
-  --delim C        field delimiter: a single character, or 'tab'
+  --delimiter C    field delimiter: one character (, ; | ...), or 'tab' / '\t' (alias --delim)
   --no-header      the first line is data; columns are named column_1, column_2, ...
   --ts-unit U      timestamp unit for CSV time columns: ns, us (default), ms, s
 
@@ -35,7 +37,7 @@ exit status: 0 ok, 1 error, 2 usage error
 """
 
 priv const INFO_HELP: str = """
-usage: bts info FILE [--ts c1,c2] [CSV options]
+usage: bts info FILE|- [--ts c1,c2] [CSV options]
 
 Prints the file's format, row and column counts, and one line per column. For Parquet only the
 footer is read (type, nulls from statistics, physical/logical type, codecs, encodings); for CSV
@@ -43,13 +45,13 @@ the file is loaded and integer/timestamp columns report whether they are sorted.
 
 options:
   --ts c1,c2       CSV: parse these columns as timestamps (ISO-8601 text or integer ticks)
-  --delim C        CSV field delimiter (a character or 'tab')
+  --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
   --no-header      CSV has no header line
   --ts-unit U      CSV timestamp unit: ns, us (default), ms, s
 """
 
 priv const HEAD_HELP: str = """
-usage: bts head FILE [-n N] [--cols c1,c2] [--format table|csv] [-o OUT.csv] [CSV options]
+usage: bts head FILE|- [-n N] [--cols c1,c2] [--format table|csv] [-o OUT.csv] [CSV options]
 
 Prints the first N rows.
 
@@ -59,7 +61,7 @@ options:
   --format FMT     table (default) or csv
   -o PATH          write CSV to PATH (implies --format csv)
   --ts c1,c2       CSV: parse these columns as timestamps (ISO-8601 text or integer ticks)
-  --delim C        CSV field delimiter (a character or 'tab')
+  --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
   --no-header      CSV has no header line
   --ts-unit U      CSV timestamp unit: ns, us (default), ms, s
 """
@@ -86,7 +88,7 @@ options:
   --sort           sort unsorted inputs stably by time instead of failing
   --format FMT     table (default) or csv
   -o PATH          write CSV to PATH (implies --format csv)
-  --delim C        CSV field delimiter (a character or 'tab')
+  --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
   --no-header      CSV has no header line
   --ts-unit U      unit of CSV time columns (ISO text or integer ticks): ns, us (default), ms, s
 """
@@ -111,7 +113,7 @@ options:
   --sort           sort unsorted input stably by time instead of failing
   --format FMT     table (default) or csv
   -o PATH          write CSV to PATH (implies --format csv)
-  --delim C        CSV field delimiter (a character or 'tab')
+  --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
   --no-header      CSV has no header line
   --ts-unit U      unit of the CSV time column (ISO text or integer ticks): ns, us (default), ms, s
 """
@@ -137,7 +139,7 @@ options:
   --keep L         columns to copy into the output (default: TS, KEY, X)
   --format FMT     table (default) or csv
   -o PATH          write CSV to PATH (implies --format csv)
-  --delim C        CSV field delimiter (a character or 'tab')
+  --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
   --no-header      CSV has no header line
   --ts-unit U      unit of the CSV time column (ISO text or integer ticks): ns, us (default), ms, s
 """
@@ -157,7 +159,7 @@ options:
   --ops OPS        comma-separated: sum, count, mean, min, max
   --format FMT     table (default) or csv
   -o PATH          write CSV to PATH (implies --format csv)
-  --delim C        CSV field delimiter (a character or 'tab')
+  --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
   --no-header      CSV has no header line
 """
 
@@ -182,7 +184,7 @@ priv fn command_help(cmd: str) -> str {
 
 /// Options taking a value, per command.
 priv fn value_options(cmd: str) -> Vec<str> {
-    let csv: Vec<str> = ["--delim"]
+    let csv: Vec<str> = ["--delimiter", "--delim"]
     let out: Vec<str> = if cmd == "info" {
         ["--ts", "--ts-unit"]
     } else if cmd == "head" {
@@ -324,17 +326,15 @@ priv struct InputOptions {
 }
 
 priv fn input_options(a: Args) -> InputOptions fails { BtsError } {
-    let delim: Option<u8> = match opt(a, "--delim") {
-        .Some(v) => {
-            let d: u8 = if v == "tab" || v == "\\t" || v == "\t" {
-                9u8
-            } else if v.len() == 1 {
-                v.byte(0)
-            } else {
-                fail BtsError.Usage { msg: "--delim expects one character or 'tab', got '$v'" }
-            }
-            .Some(d)
-        },
+    if opt(a, "--delimiter").is_some() && opt(a, "--delim").is_some() {
+        fail BtsError.Usage { msg: "give either --delimiter or --delim (an alias), not both" }
+    }
+    let delim_opt: Option<str> = match opt(a, "--delimiter") {
+        .Some(v) => .Some(v),
+        .None => opt(a, "--delim"),
+    }
+    let delim: Option<u8> = match delim_opt {
+        .Some(v) => .Some(parse_delimiter(v)?),
         .None => .None,
     }
     let unit: TimeUnit = match opt(a, "--ts-unit") {
@@ -349,6 +349,22 @@ priv fn input_options(a: Args) -> InputOptions fails { BtsError } {
         ts_unit: unit,
         explicit_csv: delim.is_some() || has_flag(a, "--no-header") || opt(a, "--ts-unit").is_some(),
     }
+}
+
+/// A field delimiter given on the command line: one ASCII character (`,` `;` `|` ...), or
+/// `tab` / `\t` (the two characters backslash and t) / a literal tab for TSV.
+priv fn parse_delimiter(v: str) -> u8 fails { BtsError } {
+    if v == "tab" || v == "\\t" || v == "\t" {
+        return 9u8
+    }
+    if v.len() != 1 || v.byte(0) >= 128u8 {
+        fail BtsError.Usage { msg: "--delimiter expects one ASCII character or 'tab', got '$v'" }
+    }
+    let d: u8 = v.byte(0)
+    if d == 34u8 || d == 10u8 || d == 13u8 {
+        fail BtsError.Usage { msg: "--delimiter cannot be a quote or a line break" }
+    }
+    d
 }
 
 /// Output format and destination.
@@ -370,22 +386,55 @@ priv fn output_options(a: Args) -> OutputOptions fails { BtsError } {
     OutputOptions { csv: csv, path: path }
 }
 
-priv fn read_input(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { BtsError } {
+/// Name of standard input in messages (the operand `-`).
+priv const STDIN_LABEL: str = "<stdin>"
+
+/// The whole input `path` in memory: a regular file, or standard input for `-`.
+priv fn read_input(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+    if path == "-" {
+        return read_stdin()?
+    }
     std.sys.Fs.read_regular_bounded(path, MAX_INPUT_BYTES) catch {
         std.sys.IoError { kind, path: p } => fail io_error(path, std.sys.IoError { kind: kind, path: p }),
     }
 }
 
+/// Read standard input to end of file (at most `MAX_INPUT_BYTES`).
+priv fn read_stdin() -> std.bytes.Bytes needs { std.sys.Stdio } fails { BtsError } {
+    let b = std.bytes.Bytes.with_capacity(1u64 << 16)
+    loop {
+        let got: u64 = std.sys.Stdio.read_in(mut b) catch {
+            std.sys.IoError { kind, path: p } => fail io_error(STDIN_LABEL, std.sys.IoError { kind: kind, path: p }),
+        }
+        if got == 0 {
+            break
+        }
+        if b.len() > MAX_INPUT_BYTES {
+            fail BtsError.Io { path: STDIN_LABEL, msg: "input larger than $MAX_INPUT_BYTES bytes" }
+        }
+    }
+    b
+}
+
+/// `path` for messages (`<stdin>` for `-`).
+priv fn input_label(path: str) -> str {
+    if path == "-" { STDIN_LABEL } else { path.clone() }
+}
+
 /// Load `path` (CSV or Parquet) keeping only `cols` (all when empty). CSV columns named in
 /// `ts_cols` are parsed as timestamps.
-priv fn load_file(path: str, io: InputOptions, cols: [str], ts_cols: [str], max_rows: Option<u64>) -> Table needs { std.sys.Fs } fails { BtsError } {
+priv fn load_file(path: str, io: InputOptions, cols: [str], ts_cols: [str], max_rows: Option<u64>) -> Table needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
     let buf = read_input(path)?
-    let data: [u8] = buf.view_of()
+    load_bytes(buf.view_of(), path, io, cols, ts_cols, max_rows)?
+}
+
+/// Decode the in-memory input `data` read from `path` (Parquet by its magic, else CSV).
+priv fn load_bytes(data: [u8], path: str, io: InputOptions, cols: [str], ts_cols: [str], max_rows: Option<u64>) -> Table fails { BtsError } {
     if bts.pq.looks_like_parquet(data) {
         if io.explicit_csv {
-            fail BtsError.Usage { msg: "CSV options (--delim, --no-header, --ts-unit) do not apply to Parquet file '$path'" }
+            fail BtsError.Usage { msg: "CSV options (--delimiter, --no-header, --ts-unit) do not apply to Parquet file '${input_label(path)}'" }
         }
-        decode_parquet(data, path, ParquetOptions { columns: cols.to_vec(), max_rows: max_rows })?
+        decode_parquet(data, input_label(path), ParquetOptions { columns: cols.to_vec(), max_rows: max_rows })?
     } else {
         let default_delim: u8 = if path.ends_with(".tsv") || path.ends_with(".TSV") { 9u8 } else { 44u8 }
         let opts = CsvOptions {
@@ -434,7 +483,12 @@ priv fn emit(out: [u8]) needs { std.sys.Stdio } fails { BtsError } {
 priv fn emit_table(t: Table, oo: OutputOptions, limit: u64) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
     let out = std.bytes.Bytes.new()
     if oo.csv {
-        write_csv(t, CsvWriteOptions.default(), mut out)
+        let tsv: bool = oo.path is .Some(p) && (p.ends_with(".tsv") || p.ends_with(".TSV"))
+        let wo = CsvWriteOptions.default()
+        if tsv {
+            wo.delimiter = 9u8
+        }
+        write_csv(t, wo, mut out)
     } else {
         render_table(t, 0, limit, PrintOptions.default(), mut out)
     }
@@ -492,9 +546,9 @@ priv fn cmd_info(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
     push_kv(mut out, "file", file)
     if bts.pq.looks_like_parquet(data) {
         if io.explicit_csv || !ts_cols.is_empty() {
-            fail BtsError.Usage { msg: "CSV options (--delim, --no-header, --ts, --ts-unit) do not apply to Parquet files" }
+            fail BtsError.Usage { msg: "CSV options (--delimiter, --no-header, --ts, --ts-unit) do not apply to Parquet files" }
         }
-        let info = parquet_info(data, file)?
+        let info = parquet_info(data, input_label(file))?
         push_kv(mut out, "format", "parquet")
         push_kv(mut out, "rows", "${info.num_rows}")
         push_kv(mut out, "columns", "${info.columns.len()}")
@@ -552,7 +606,7 @@ priv fn cmd_info(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
             out.push_byte(10u8)
         }
     } else {
-        let t = load_file(file, io, [], ts_cols, .None)?
+        let t = load_bytes(data, file, io, [], ts_cols, .None)?
         push_kv(mut out, "format", "csv")
         push_kv(mut out, "rows", "${t.num_rows()}")
         push_kv(mut out, "columns", "${t.num_cols()}")
@@ -593,6 +647,9 @@ priv fn cmd_head(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
 }
 
 priv fn cmd_asof(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+    if a.operands[0] == "-" && a.operands[1] == "-" {
+        fail BtsError.Usage { msg: "only one of LEFT and RIGHT can be '-' (standard input)" }
+    }
     let io = input_options(a)?
     let oo = output_options(a)?
     let on: str = required(a, "--on")?

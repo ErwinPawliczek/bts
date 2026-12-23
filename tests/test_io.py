@@ -698,6 +698,88 @@ def csv_edge_files(ctx):
     assert p.returncode == 2
 
 
+def run_bts_stdin(data, *args, ok=True):
+    p = subprocess.run([str(BTS), *map(str, args)], input=data, capture_output=True)
+    if ok and p.returncode != 0:
+        raise AssertionError(f"bts {' '.join(map(str, args))} < stdin failed ({p.returncode}): {p.stderr.decode(errors='replace')}")
+    return p
+
+
+@test
+def stdin_input_for_every_command(ctx):
+    """'-' reads CSV (or Parquet) from standard input; results match reading the file."""
+    pq_path = ctx.parquet["pa_default"]
+    csv_text = bts_csv(pq_path, "-n", N_ROWS, "--cols", "ts,cat,i64,f64,s")
+    csv_path = ctx.tmp / "stdin_src.csv"
+    csv_path.write_text(csv_text, encoding="utf-8")
+    data = csv_text.encode("utf-8")
+    cases = [
+        ["head", "{}", "-n", "100", "--ts", "ts", "--format", "csv"],
+        ["info", "{}", "--ts", "ts"],
+        ["groupby", "{}", "--by", "cat", "--col", "i64", "--ops", "count,min,max", "--format", "csv"],
+        ["bars", "{}", "--ts", "ts", "--every", "1m", "--price", "f64", "--by", "cat", "--format", "csv"],
+        ["rolling", "{}", "--col", "f64", "--window", "5", "--ops", "sum,max", "--ts", "ts", "--format", "csv"],
+    ]
+    for case in cases:
+        from_file = run_bts(*[str(csv_path) if a == "{}" else a for a in case]).stdout
+        from_stdin = run_bts_stdin(data, *["-" if a == "{}" else a for a in case]).stdout
+        if case[0] == "info":
+            from_file = from_file.replace(str(csv_path).encode(), b"-")
+        assert from_stdin == from_file, case
+    # Parquet bytes on stdin are detected by their magic too.
+    assert run_bts_stdin(pq_path.read_bytes(), "head", "-", "-n", 7, "--format", "csv").stdout == \
+        run_bts("head", pq_path, "-n", 7, "--format", "csv").stdout
+    # asof: either side may be '-', not both.
+    left = ctx.tmp / "stdin_left.csv"
+    left.write_text(bts_csv(pq_path, "-n", 300, "--cols", "ts,cat"), encoding="utf-8")
+    want = run_bts("asof", left, csv_path, "--on", "ts", "--by", "cat", "--format", "csv").stdout
+    assert run_bts_stdin(left.read_bytes(), "asof", "-", csv_path, "--on", "ts", "--by", "cat", "--format", "csv").stdout == want
+    assert run_bts_stdin(data, "asof", left, "-", "--on", "ts", "--by", "cat", "--format", "csv").stdout == want
+    p = run_bts_stdin(data, "asof", "-", "-", "--on", "ts", ok=False)
+    assert p.returncode == 2 and b"only one of LEFT and RIGHT" in p.stderr, p.stderr
+    # Empty stdin is an empty CSV; a CSV parse error names the line.
+    assert run_bts_stdin(b"", "head", "-", "--format", "csv").stdout == b"\n"
+    p = run_bts_stdin(b"a,b\n1,2\n3\n", "head", "-", ok=False)
+    assert p.returncode == 1 and b"line 3" in p.stderr, p.stderr
+    p = run_bts_stdin(pq_path.read_bytes()[:100], "head", "-", ok=False)
+    assert p.returncode == 1 and b"<stdin>" in p.stderr, p.stderr
+
+
+@test
+def csv_delimiters_and_tsv(ctx):
+    d = ctx.tmp / "delims"
+    d.mkdir()
+    rows = [["k", "v", "s"], ["1", "2.5", "x y"], ["2", "", "has,comma"], ["3", "-1", "z"]]
+    want = 'k,v,s\n1,2.5,x y\n2,,"has,comma"\n3,-1.0,z\n'
+    for delim, flag in [("|", "|"), (";", ";"), ("\t", "tab"), ("\t", "\\t"), ("\t", "\t"), (":", ":")]:
+        text = "\n".join(delim.join(f'"{c}"' if delim == "," and "," in c else c for c in r) for r in rows) + "\n"
+        p = d / "in.txt"
+        p.write_text(text)
+        assert bts_csv(p, "--delimiter", flag) == want, (delim, flag)
+        assert bts_csv(p, "--delim", flag) == want, (delim, flag)
+        assert run_bts_stdin(text.encode(), "head", "-", "--delimiter", flag, "--format", "csv").stdout.decode() == want
+    tsv = d / "t.tsv"
+    tsv.write_text("\n".join("\t".join(r) for r in rows) + "\n")
+    assert bts_csv(tsv) == want  # .tsv defaults to tabs
+    pipe_tsv = d / "pipes.tsv"
+    pipe_tsv.write_text("\n".join("|".join(r) for r in rows) + "\n")
+    assert bts_csv(pipe_tsv, "--delimiter", "|") == want  # an explicit delimiter wins
+    for bad in ["ab", "", '"']:
+        p = run_bts("head", tsv, "--delimiter", bad, ok=False)
+        assert p.returncode == 2 and b"--delimiter" in p.stderr, (bad, p.stderr)
+    p = run_bts("head", tsv, "--delimiter", ";", "--delim", ";", ok=False)
+    assert p.returncode == 2 and b"not both" in p.stderr, p.stderr
+    p = run_bts("head", ctx.parquet["pa_default"], "--delimiter", ";", ok=False)
+    assert p.returncode == 2 and b"do not apply to Parquet" in p.stderr, p.stderr
+    # -o x.tsv writes tab-separated output that reads back (and pyarrow agrees).
+    out = d / "out.tsv"
+    run_bts("head", tsv, "-o", out)
+    assert out.read_text() == want.replace(",", "\t").replace('"has\tcomma"', "has,comma")
+    assert bts_csv(out) == want
+    got = pacsv.read_csv(out, parse_options=pacsv.ParseOptions(delimiter="\t"))
+    assert got.column("s").to_pylist() == ["x y", "has,comma", "z"]
+
+
 @test
 def csv_timestamps(ctx):
     p = ctx.tmp / "ts.csv"
