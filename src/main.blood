@@ -439,12 +439,39 @@ priv fn emit_table(t: Table, oo: OutputOptions, limit: u64) needs { std.sys.Fs, 
         render_table(t, 0, limit, PrintOptions.default(), mut out)
     }
     match oo.path {
-        .Some(path) => {
-            std.sys.Fs.write(path, out.into_vec()) catch {
-                std.sys.IoError { kind, path: p } => fail io_error(path, std.sys.IoError { kind: kind, path: p }),
-            }
-        },
+        .Some(path) => write_output(path, out.into_vec())?,
         .None => emit(out.view_of())?,
+    }
+}
+
+/// Write `bytes` to the output target `path`:
+/// - `-` is standard output;
+/// - an existing non-regular file (character device such as `/dev/null`, FIFO, socket) is opened
+///   write-only and written in place (an atomic temp-file rename is impossible there);
+/// - anything else (a regular file, or a new path) is replaced atomically, so readers never see
+///   a half-written file.
+priv fn write_output(path: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+    if path == "-" {
+        return emit(bytes)?
+    }
+    let special: bool = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == .Other
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let r: Result<(), std.sys.IoError> = try {
+        if special {
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+            let w: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, bytes)? }
+            std.sys.Fs.close(move fd)?
+            w?
+        } else {
+            std.sys.Fs.write(path, bytes)?
+        }
+    }
+    if r is .Err(e) {
+        fail io_error(path, e)
     }
 }
 

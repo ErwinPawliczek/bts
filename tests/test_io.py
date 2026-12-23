@@ -409,6 +409,33 @@ def parquet_output_file_matches_stdout(ctx):
 
 
 @test
+def output_to_dev_null_fifo_and_stdout(ctx):
+    """-o works for character devices, FIFOs, and '-' (stdout), not only regular files."""
+    import threading
+    path = ctx.parquet["pa_default"]
+    want = run_bts("head", path, "-n", 50, "--format", "csv").stdout
+    for cmd in (["head", path, "-n", 50], ["groupby", path, "--by", "cat", "--col", "i64", "--ops", "count"]):
+        p = run_bts(*cmd, "-o", "/dev/null")
+        assert p.returncode == 0 and p.stdout == b"" and p.stderr == b"", p.stderr
+    assert run_bts("head", path, "-n", 50, "-o", "-").stdout == want
+    fifo = ctx.tmp / "out.fifo"
+    os.mkfifo(fifo)
+    got = []
+    reader = threading.Thread(target=lambda: got.append(open(fifo, "rb").read()))
+    reader.start()
+    run_bts("head", path, "-n", 50, "-o", fifo)
+    reader.join(timeout=30)
+    assert got and got[0] == want, "FIFO output differs"
+    # A regular file is still replaced whole (atomic temp-file rename).
+    reg = ctx.tmp / "reg.csv"
+    reg.write_bytes(b"x" * 100000)
+    run_bts("head", path, "-n", 50, "-o", reg)
+    assert reg.read_bytes() == want
+    p = run_bts("head", path, "-o", ctx.tmp / "no_such_dir" / "x.csv", ok=False)
+    assert p.returncode == 1 and b"no such file" in p.stderr, p.stderr
+
+
+@test
 def parquet_table_format_runs(ctx):
     p = run_bts("head", ctx.parquet["dd_default"], "-n", 5)
     text = p.stdout.decode("utf-8")
