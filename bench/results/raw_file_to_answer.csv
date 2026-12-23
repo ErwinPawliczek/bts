@@ -1,525 +1,181 @@
-size,rows,op,format,engine,threads,cpus,node,rep,kind,wall_s,peak_rss_mb,verified
--,0,startup,-,duckdb,1,16,0,0,warmup,0.1343,80.3,n/a
--,0,startup,-,duckdb,1,16,0,1,timed,0.1312,80.3,n/a
--,0,startup,-,duckdb,1,16,0,2,timed,0.1309,80.2,n/a
--,0,startup,-,duckdb,1,16,0,3,timed,0.1289,80.3,n/a
--,0,startup,-,duckdb,1,16,0,4,timed,0.1291,80.3,n/a
--,0,startup,-,duckdb,1,16,0,5,timed,0.1282,80.2,n/a
--,0,startup,-,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.1335,80.4,n/a
--,0,startup,-,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.1306,80.0,n/a
--,0,startup,-,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.1333,80.0,n/a
--,0,startup,-,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.131,80.3,n/a
--,0,startup,-,duckdb,8,2 5 6 7 17 18 19 20,0,4,timed,0.1517,80.0,n/a
--,0,startup,-,duckdb,8,2 5 6 7 17 18 19 20,0,5,timed,0.1302,80.7,n/a
--,0,startup,-,polars,1,7,0,0,warmup,0.1518,57.5,n/a
--,0,startup,-,polars,1,7,0,1,timed,0.1465,57.5,n/a
--,0,startup,-,polars,1,7,0,2,timed,0.147,57.2,n/a
--,0,startup,-,polars,1,7,0,3,timed,0.1466,57.5,n/a
--,0,startup,-,polars,1,7,0,4,timed,0.1459,57.3,n/a
--,0,startup,-,polars,1,7,0,5,timed,0.1472,57.5,n/a
--,0,startup,-,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.1583,57.4,n/a
--,0,startup,-,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.1489,57.6,n/a
--,0,startup,-,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.1605,57.5,n/a
--,0,startup,-,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.1491,57.4,n/a
--,0,startup,-,polars,8,2 5 6 7 17 18 19 20,0,4,timed,0.1657,57.6,n/a
--,0,startup,-,polars,8,2 5 6 7 17 18 19 20,0,5,timed,0.1532,57.5,n/a
-1m,1000000,asof,parquet,bts,1,16,0,0,warmup,0.3077,127.0,reference
-1m,1000000,asof,parquet,bts,1,16,0,1,timed,0.2943,127.0,reference
-1m,1000000,asof,parquet,bts,1,16,0,2,timed,0.2911,127.0,reference
-1m,1000000,asof,parquet,bts,1,16,0,3,timed,0.2903,127.0,reference
-1m,1000000,asof,parquet,bts,1,16,0,4,timed,0.2884,127.0,reference
-1m,1000000,asof,parquet,bts,1,16,0,5,timed,0.2956,127.0,reference
-1m,1000000,asof,parquet,duckdb,1,16,0,0,warmup,0.7441,234.5,exact
-1m,1000000,asof,parquet,duckdb,1,16,0,1,timed,0.751,233.3,exact
-1m,1000000,asof,parquet,duckdb,1,16,0,2,timed,0.7499,233.4,exact
-1m,1000000,asof,parquet,duckdb,1,16,0,3,timed,0.7526,233.2,exact
-1m,1000000,asof,parquet,duckdb,1,16,0,4,timed,0.7511,234.5,exact
-1m,1000000,asof,parquet,duckdb,1,16,0,5,timed,0.7494,234.3,exact
-1m,1000000,asof,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.3626,379.5,exact
-1m,1000000,asof,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.35,365.4,exact
-1m,1000000,asof,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.3594,384.9,exact
-1m,1000000,asof,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.3524,364.4,exact
-1m,1000000,asof,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,4,timed,0.3456,365.6,exact
-1m,1000000,asof,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,5,timed,0.4055,391.1,exact
-1m,1000000,asof,parquet,polars,1,16,0,0,warmup,0.4089,133.8,exact
-1m,1000000,asof,parquet,polars,1,16,0,1,timed,0.4035,133.8,exact
-1m,1000000,asof,parquet,polars,1,16,0,2,timed,0.4033,133.7,exact
-1m,1000000,asof,parquet,polars,1,16,0,3,timed,0.4016,133.8,exact
-1m,1000000,asof,parquet,polars,1,16,0,4,timed,0.4003,133.8,exact
-1m,1000000,asof,parquet,polars,1,16,0,5,timed,0.3996,133.8,exact
-1m,1000000,asof,parquet,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.2366,158.5,exact
-1m,1000000,asof,parquet,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.2339,159.2,exact
-1m,1000000,asof,parquet,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.2301,158.5,exact
-1m,1000000,asof,parquet,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.2324,157.3,exact
-1m,1000000,asof,parquet,polars,8,2 5 6 7 17 18 19 20,0,4,timed,0.2306,160.3,exact
-1m,1000000,asof,parquet,polars,8,2 5 6 7 17 18 19 20,0,5,timed,0.2275,159.9,exact
-1m,1000000,asof,csv,bts,1,16,0,0,warmup,0.6464,119.2,reference
-1m,1000000,asof,csv,bts,1,16,0,1,timed,0.6404,119.2,reference
-1m,1000000,asof,csv,bts,1,16,0,2,timed,0.6479,119.2,reference
-1m,1000000,asof,csv,bts,1,16,0,3,timed,0.6456,119.2,reference
-1m,1000000,asof,csv,bts,1,16,0,4,timed,0.6444,119.2,reference
-1m,1000000,asof,csv,bts,1,16,0,5,timed,0.6388,119.2,reference
-1m,1000000,asof,csv,duckdb,1,16,0,0,warmup,1.2739,316.0,exact
-1m,1000000,asof,csv,duckdb,1,16,0,1,timed,1.2788,316.2,exact
-1m,1000000,asof,csv,duckdb,1,16,0,2,timed,1.2903,342.9,exact
-1m,1000000,asof,csv,duckdb,1,16,0,3,timed,1.2902,342.4,exact
-1m,1000000,asof,csv,duckdb,1,16,0,4,timed,1.2823,294.1,exact
-1m,1000000,asof,csv,duckdb,1,16,0,5,timed,1.2872,340.5,exact
-1m,1000000,asof,csv,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.476,439.5,exact
-1m,1000000,asof,csv,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.4758,422.6,exact
-1m,1000000,asof,csv,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.5149,423.9,exact
-1m,1000000,asof,csv,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.4628,421.9,exact
-1m,1000000,asof,csv,duckdb,8,2 5 6 7 17 18 19 20,0,4,timed,0.473,445.0,exact
-1m,1000000,asof,csv,duckdb,8,2 5 6 7 17 18 19 20,0,5,timed,0.4768,443.2,exact
-1m,1000000,asof,csv,polars,1,16,0,0,warmup,2.0851,203.5,exact
-1m,1000000,asof,csv,polars,1,16,0,1,timed,2.059,204.9,exact
-1m,1000000,asof,csv,polars,1,16,0,2,timed,2.0658,203.9,exact
-1m,1000000,asof,csv,polars,1,16,0,3,timed,2.0683,203.9,exact
-1m,1000000,asof,csv,polars,1,16,0,4,timed,2.0655,204.7,exact
-1m,1000000,asof,csv,polars,1,16,0,5,timed,2.0672,204.0,exact
-1m,1000000,asof,csv,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.4739,243.2,exact
-1m,1000000,asof,csv,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.4855,245.7,exact
-1m,1000000,asof,csv,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.5151,245.5,exact
-1m,1000000,asof,csv,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.501,246.0,exact
-1m,1000000,asof,csv,polars,8,2 5 6 7 17 18 19 20,0,4,timed,0.5057,245.7,exact
-1m,1000000,asof,csv,polars,8,2 5 6 7 17 18 19 20,0,5,timed,0.4937,244.9,exact
-1m,1000000,asof_by,parquet,bts,1,16,0,0,warmup,0.3828,133.5,reference
-1m,1000000,asof_by,parquet,bts,1,16,0,1,timed,0.3629,133.5,reference
-1m,1000000,asof_by,parquet,bts,1,16,0,2,timed,0.4127,133.5,reference
-1m,1000000,asof_by,parquet,bts,1,16,0,3,timed,0.3652,133.5,reference
-1m,1000000,asof_by,parquet,bts,1,16,0,4,timed,0.3639,133.5,reference
-1m,1000000,asof_by,parquet,bts,1,16,0,5,timed,0.3639,133.5,reference
-1m,1000000,asof_by,parquet,duckdb,1,16,0,0,warmup,1.2355,299.3,exact
-1m,1000000,asof_by,parquet,duckdb,1,16,0,1,timed,1.2503,300.5,exact
-1m,1000000,asof_by,parquet,duckdb,1,16,0,2,timed,1.2492,300.4,exact
-1m,1000000,asof_by,parquet,duckdb,1,16,0,3,timed,1.2465,299.9,exact
-1m,1000000,asof_by,parquet,duckdb,1,16,0,4,timed,1.2487,300.5,exact
-1m,1000000,asof_by,parquet,duckdb,1,16,0,5,timed,1.2473,299.5,exact
-1m,1000000,asof_by,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.445,491.6,exact
-1m,1000000,asof_by,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.4482,450.6,exact
-1m,1000000,asof_by,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.4377,464.4,exact
-1m,1000000,asof_by,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.4463,459.9,exact
-1m,1000000,asof_by,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,4,timed,0.4422,485.2,exact
-1m,1000000,asof_by,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,5,timed,0.4518,495.7,exact
-1m,1000000,asof_by,parquet,polars,1,16,0,0,warmup,0.5457,252.7,exact
-1m,1000000,asof_by,parquet,polars,1,16,0,1,timed,0.5413,252.3,exact
-1m,1000000,asof_by,parquet,polars,1,16,0,2,timed,0.5397,252.7,exact
-1m,1000000,asof_by,parquet,polars,1,16,0,3,timed,0.5434,252.7,exact
-1m,1000000,asof_by,parquet,polars,1,16,0,4,timed,0.5484,252.6,exact
-1m,1000000,asof_by,parquet,polars,1,16,0,5,timed,0.5414,252.3,exact
-1m,1000000,asof_by,parquet,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.27,293.3,exact
-1m,1000000,asof_by,parquet,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.2737,292.9,exact
-1m,1000000,asof_by,parquet,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.2712,293.1,exact
-1m,1000000,asof_by,parquet,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.2702,291.2,exact
-1m,1000000,asof_by,parquet,polars,8,2 5 6 7 17 18 19 20,0,4,timed,0.2713,293.8,exact
-1m,1000000,asof_by,parquet,polars,8,2 5 6 7 17 18 19 20,0,5,timed,0.2737,293.8,exact
-1m,1000000,asof_by,csv,bts,1,16,0,0,warmup,0.7581,159.9,reference
-1m,1000000,asof_by,csv,bts,1,16,0,1,timed,0.762,159.8,reference
-1m,1000000,asof_by,csv,bts,1,16,0,2,timed,0.7534,159.8,reference
-1m,1000000,asof_by,csv,bts,1,16,0,3,timed,0.7601,159.9,reference
-1m,1000000,asof_by,csv,bts,1,16,0,4,timed,0.7578,159.8,reference
-1m,1000000,asof_by,csv,bts,1,16,0,5,timed,0.7604,159.8,reference
-1m,1000000,asof_by,csv,duckdb,1,16,0,0,warmup,1.8254,351.5,exact
-1m,1000000,asof_by,csv,duckdb,1,16,0,1,timed,1.8321,358.3,exact
-1m,1000000,asof_by,csv,duckdb,1,16,0,2,timed,1.8275,358.7,exact
-1m,1000000,asof_by,csv,duckdb,1,16,0,3,timed,1.8393,352.7,exact
-1m,1000000,asof_by,csv,duckdb,1,16,0,4,timed,1.8235,351.3,exact
-1m,1000000,asof_by,csv,duckdb,1,16,0,5,timed,1.8146,352.9,exact
-1m,1000000,asof_by,csv,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.5531,547.5,exact
-1m,1000000,asof_by,csv,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.54,517.2,exact
-1m,1000000,asof_by,csv,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.5471,530.2,exact
-1m,1000000,asof_by,csv,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.5297,514.9,exact
-1m,1000000,asof_by,csv,duckdb,8,2 5 6 7 17 18 19 20,0,4,timed,0.5439,555.7,exact
-1m,1000000,asof_by,csv,duckdb,8,2 5 6 7 17 18 19 20,0,5,timed,0.557,536.7,exact
-1m,1000000,asof_by,csv,polars,1,16,0,0,warmup,2.2917,281.0,exact
-1m,1000000,asof_by,csv,polars,1,16,0,1,timed,2.2561,281.3,exact
-1m,1000000,asof_by,csv,polars,1,16,0,2,timed,2.2491,276.7,exact
-1m,1000000,asof_by,csv,polars,1,16,0,3,timed,2.2534,282.0,exact
-1m,1000000,asof_by,csv,polars,1,16,0,4,timed,2.2522,280.9,exact
-1m,1000000,asof_by,csv,polars,1,16,0,5,timed,2.251,270.3,exact
-1m,1000000,asof_by,csv,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.5552,355.2,exact
-1m,1000000,asof_by,csv,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.5438,357.7,exact
-1m,1000000,asof_by,csv,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.5683,352.1,exact
-1m,1000000,asof_by,csv,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.5386,356.5,exact
-1m,1000000,asof_by,csv,polars,8,2 5 6 7 17 18 19 20,0,4,timed,0.5654,351.9,exact
-1m,1000000,asof_by,csv,polars,8,2 5 6 7 17 18 19 20,0,5,timed,0.5446,353.7,exact
-1m,1000000,bars,parquet,bts,1,16,0,0,warmup,0.0971,67.5,reference
-1m,1000000,bars,parquet,bts,1,16,0,1,timed,0.0936,67.4,reference
-1m,1000000,bars,parquet,bts,1,16,0,2,timed,0.0941,67.5,reference
-1m,1000000,bars,parquet,bts,1,16,0,3,timed,0.0936,67.5,reference
-1m,1000000,bars,parquet,bts,1,16,0,4,timed,0.094,67.5,reference
-1m,1000000,bars,parquet,bts,1,16,0,5,timed,0.0948,67.5,reference
-1m,1000000,bars,parquet,duckdb,1,16,0,0,warmup,0.2292,103.0,exact
-1m,1000000,bars,parquet,duckdb,1,16,0,1,timed,0.2298,103.0,exact
-1m,1000000,bars,parquet,duckdb,1,16,0,2,timed,0.2291,102.9,exact
-1m,1000000,bars,parquet,duckdb,1,16,0,3,timed,0.2297,102.9,exact
-1m,1000000,bars,parquet,duckdb,1,16,0,4,timed,0.2302,102.9,exact
-1m,1000000,bars,parquet,duckdb,1,16,0,5,timed,0.2296,103.0,exact
-1m,1000000,bars,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.241,103.3,exact
-1m,1000000,bars,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.2413,102.7,exact
-1m,1000000,bars,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.245,102.8,exact
-1m,1000000,bars,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.2273,99.9,exact
-1m,1000000,bars,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,4,timed,0.241,102.2,exact
-1m,1000000,bars,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,5,timed,0.2347,102.7,exact
-1m,1000000,bars,parquet,polars,1,7,0,0,warmup,0.2408,134.9,exact
-1m,1000000,bars,parquet,polars,1,7,0,1,timed,0.2456,134.9,exact
-1m,1000000,bars,parquet,polars,1,7,0,2,timed,0.2405,135.6,exact
-1m,1000000,bars,parquet,polars,1,7,0,3,timed,0.2406,134.9,exact
-1m,1000000,bars,parquet,polars,1,7,0,4,timed,0.2401,135.6,exact
-1m,1000000,bars,parquet,polars,1,7,0,5,timed,0.24,135.1,exact
-1m,1000000,bars,parquet,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.2033,156.8,exact
-1m,1000000,bars,parquet,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.2132,156.4,exact
-1m,1000000,bars,parquet,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.2088,156.9,exact
-1m,1000000,bars,parquet,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.212,156.6,exact
-1m,1000000,bars,parquet,polars,8,2 5 6 7 17 18 19 20,0,4,timed,0.2121,156.5,exact
-1m,1000000,bars,parquet,polars,8,2 5 6 7 17 18 19 20,0,5,timed,0.2042,156.4,exact
-1m,1000000,bars,csv,bts,1,16,0,0,warmup,0.3116,85.2,reference
-1m,1000000,bars,csv,bts,1,16,0,1,timed,0.3113,85.2,reference
-1m,1000000,bars,csv,bts,1,16,0,2,timed,0.3127,85.3,reference
-1m,1000000,bars,csv,bts,1,16,0,3,timed,0.3197,85.2,reference
-1m,1000000,bars,csv,bts,1,16,0,4,timed,0.3147,85.2,reference
-1m,1000000,bars,csv,bts,1,16,0,5,timed,0.4428,85.2,reference
-1m,1000000,bars,csv,duckdb,1,16,0,0,warmup,0.513,143.3,exact
-1m,1000000,bars,csv,duckdb,1,16,0,1,timed,0.5116,144.6,exact
-1m,1000000,bars,csv,duckdb,1,16,0,2,timed,0.511,144.0,exact
-1m,1000000,bars,csv,duckdb,1,16,0,3,timed,0.5134,144.6,exact
-1m,1000000,bars,csv,duckdb,1,16,0,4,timed,0.514,144.6,exact
-1m,1000000,bars,csv,duckdb,1,16,0,5,timed,0.5121,144.7,exact
-1m,1000000,bars,csv,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.2994,166.5,exact
-1m,1000000,bars,csv,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.2738,151.1,exact
-1m,1000000,bars,csv,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.2751,151.3,exact
-1m,1000000,bars,csv,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.2888,167.6,exact
-1m,1000000,bars,csv,duckdb,8,2 5 6 7 17 18 19 20,0,4,timed,0.2831,150.9,exact
-1m,1000000,bars,csv,duckdb,8,2 5 6 7 17 18 19 20,0,5,timed,0.2797,151.3,exact
-1m,1000000,bars,csv,polars,1,7,0,0,warmup,1.0877,150.3,exact
-1m,1000000,bars,csv,polars,1,7,0,1,timed,1.0913,150.9,exact
-1m,1000000,bars,csv,polars,1,7,0,2,timed,1.093,150.8,exact
-1m,1000000,bars,csv,polars,1,7,0,3,timed,1.0916,151.6,exact
-1m,1000000,bars,csv,polars,1,7,0,4,timed,1.0943,150.8,exact
-1m,1000000,bars,csv,polars,1,7,0,5,timed,1.0939,151.8,exact
-1m,1000000,bars,csv,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.382,192.5,exact
-1m,1000000,bars,csv,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.3867,195.5,exact
-1m,1000000,bars,csv,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.3899,196.9,exact
-1m,1000000,bars,csv,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.3619,194.8,exact
-1m,1000000,bars,csv,polars,8,2 5 6 7 17 18 19 20,0,4,timed,0.3853,195.7,exact
-1m,1000000,bars,csv,polars,8,2 5 6 7 17 18 19 20,0,5,timed,0.4056,193.8,exact
-1m,1000000,rolling,parquet,bts,1,16,0,0,warmup,0.4241,166.5,reference
-1m,1000000,rolling,parquet,bts,1,16,0,1,timed,0.4132,166.4,reference
-1m,1000000,rolling,parquet,bts,1,16,0,2,timed,0.4117,166.5,reference
-1m,1000000,rolling,parquet,bts,1,16,0,3,timed,0.4244,166.5,reference
-1m,1000000,rolling,parquet,bts,1,16,0,4,timed,0.4101,166.4,reference
-1m,1000000,rolling,parquet,bts,1,16,0,5,timed,0.4103,166.5,reference
-1m,1000000,rolling,parquet,duckdb,1,16,0,0,warmup,1.5241,199.0,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,duckdb,1,16,0,1,timed,1.5606,197.7,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,duckdb,1,16,0,2,timed,1.532,197.2,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,duckdb,1,16,0,3,timed,1.5245,198.5,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,duckdb,1,16,0,4,timed,1.5246,197.6,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,duckdb,1,16,0,5,timed,1.5244,197.1,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.443,456.7,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.5306,447.4,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.441,454.8,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.4339,454.6,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,4,timed,0.445,455.7,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,5,timed,0.4349,454.9,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,parquet,polars,1,16,0,0,warmup,0.503,137.8,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,parquet,polars,1,16,0,1,timed,0.5214,137.6,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,parquet,polars,1,16,0,2,timed,0.5044,137.8,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,parquet,polars,1,16,0,3,timed,0.5033,137.5,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,parquet,polars,1,16,0,4,timed,0.5032,137.8,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,parquet,polars,1,16,0,5,timed,0.5041,137.8,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,parquet,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.2499,162.1,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,parquet,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.2588,162.1,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,parquet,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.2503,159.0,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,parquet,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.2512,158.8,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,parquet,polars,8,2 5 6 7 17 18 19 20,0,4,timed,0.2586,160.0,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,parquet,polars,8,2 5 6 7 17 18 19 20,0,5,timed,0.2504,165.4,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,rolling,csv,bts,1,16,0,0,warmup,0.5879,161.6,reference
-1m,1000000,rolling,csv,bts,1,16,0,1,timed,0.5862,161.6,reference
-1m,1000000,rolling,csv,bts,1,16,0,2,timed,0.6388,161.6,reference
-1m,1000000,rolling,csv,bts,1,16,0,3,timed,0.5876,161.6,reference
-1m,1000000,rolling,csv,bts,1,16,0,4,timed,0.5884,161.6,reference
-1m,1000000,rolling,csv,bts,1,16,0,5,timed,0.5857,161.6,reference
-1m,1000000,rolling,csv,duckdb,1,16,0,0,warmup,1.8063,251.3,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,duckdb,1,16,0,1,timed,1.8044,258.8,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,duckdb,1,16,0,2,timed,1.7967,235.4,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,duckdb,1,16,0,3,timed,1.806,258.8,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,duckdb,1,16,0,4,timed,1.7969,258.8,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,duckdb,1,16,0,5,timed,1.8016,244.7,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.5045,451.7,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.4955,471.5,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.499,465.0,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.4932,465.1,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,duckdb,8,2 5 6 7 17 18 19 20,0,4,timed,0.4942,452.7,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,duckdb,8,2 5 6 7 17 18 19 20,0,5,timed,0.4925,471.3,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,1,16,0,0,warmup,1.342,163.9,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,1,16,0,1,timed,1.3439,161.8,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,1,16,0,2,timed,1.3298,162.5,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,1,16,0,3,timed,1.3356,162.0,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,1,16,0,4,timed,1.3336,162.3,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,1,16,0,5,timed,1.3586,162.8,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.4397,207.0,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.4426,208.2,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.4113,208.0,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.4063,207.3,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,8,2 5 6 7 17 18 19 20,0,4,timed,0.4069,207.5,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,rolling,csv,polars,8,2 5 6 7 17 18 19 20,0,5,timed,0.4287,207.5,"ok(tol, max_rel=1.3e-15)"
-1m,1000000,groupby,parquet,bts,1,16,0,0,warmup,0.0661,34.8,reference
-1m,1000000,groupby,parquet,bts,1,16,0,1,timed,0.052,34.8,reference
-1m,1000000,groupby,parquet,bts,1,16,0,2,timed,0.0524,34.8,reference
-1m,1000000,groupby,parquet,bts,1,16,0,3,timed,0.0516,34.8,reference
-1m,1000000,groupby,parquet,bts,1,16,0,4,timed,0.0511,34.8,reference
-1m,1000000,groupby,parquet,bts,1,16,0,5,timed,0.0505,34.8,reference
-1m,1000000,groupby,parquet,duckdb,1,16,0,0,warmup,0.1639,94.5,exact
-1m,1000000,groupby,parquet,duckdb,1,16,0,1,timed,0.1674,94.2,exact
-1m,1000000,groupby,parquet,duckdb,1,16,0,2,timed,0.1665,94.2,exact
-1m,1000000,groupby,parquet,duckdb,1,16,0,3,timed,0.1651,94.3,exact
-1m,1000000,groupby,parquet,duckdb,1,16,0,4,timed,0.1632,94.2,exact
-1m,1000000,groupby,parquet,duckdb,1,16,0,5,timed,0.1634,94.2,exact
-1m,1000000,groupby,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.1719,89.8,exact
-1m,1000000,groupby,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.1668,90.0,exact
-1m,1000000,groupby,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.166,89.9,exact
-1m,1000000,groupby,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.1807,90.9,exact
-1m,1000000,groupby,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,4,timed,0.167,89.3,exact
-1m,1000000,groupby,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,5,timed,0.1683,89.6,exact
-1m,1000000,groupby,parquet,polars,1,16,0,0,warmup,0.1933,108.8,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,groupby,parquet,polars,1,16,0,1,timed,0.1916,108.8,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,groupby,parquet,polars,1,16,0,2,timed,0.2258,108.9,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,groupby,parquet,polars,1,16,0,3,timed,0.191,108.9,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,groupby,parquet,polars,1,16,0,4,timed,0.1911,108.9,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,groupby,parquet,polars,1,16,0,5,timed,0.1917,108.8,"ok(tol, max_rel=1.4e-15)"
-1m,1000000,groupby,parquet,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.1948,119.8,"ok(tol, max_rel=5.3e-14)"
-1m,1000000,groupby,parquet,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.1904,119.9,"ok(tol, max_rel=5.3e-14)"
-1m,1000000,groupby,parquet,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.1878,119.7,"ok(tol, max_rel=5.3e-14)"
-1m,1000000,groupby,parquet,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.1851,119.5,"ok(tol, max_rel=5.3e-14)"
-1m,1000000,groupby,parquet,polars,8,2 5 6 7 17 18 19 20,0,4,timed,0.1898,120.7,"ok(tol, max_rel=5.3e-14)"
-1m,1000000,groupby,parquet,polars,8,2 5 6 7 17 18 19 20,0,5,timed,0.1966,119.4,"ok(tol, max_rel=5.3e-14)"
-1m,1000000,groupby,csv,bts,1,16,0,0,warmup,0.1979,81.0,reference
-1m,1000000,groupby,csv,bts,1,16,0,1,timed,0.2025,81.0,reference
-1m,1000000,groupby,csv,bts,1,16,0,2,timed,0.2854,81.0,reference
-1m,1000000,groupby,csv,bts,1,16,0,3,timed,0.2055,81.0,reference
-1m,1000000,groupby,csv,bts,1,16,0,4,timed,0.2056,81.0,reference
-1m,1000000,groupby,csv,bts,1,16,0,5,timed,0.2046,81.0,reference
-1m,1000000,groupby,csv,duckdb,1,16,0,0,warmup,0.3634,139.3,exact
-1m,1000000,groupby,csv,duckdb,1,16,0,1,timed,0.3653,139.5,exact
-1m,1000000,groupby,csv,duckdb,1,16,0,2,timed,0.4004,141.4,exact
-1m,1000000,groupby,csv,duckdb,1,16,0,3,timed,0.3643,142.0,exact
-1m,1000000,groupby,csv,duckdb,1,16,0,4,timed,0.3646,139.4,exact
-1m,1000000,groupby,csv,duckdb,1,16,0,5,timed,0.365,139.3,exact
-1m,1000000,groupby,csv,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.253,144.6,"ok(tol, max_rel=5.0e-14)"
-1m,1000000,groupby,csv,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.2637,161.0,"ok(tol, max_rel=5.0e-14)"
-1m,1000000,groupby,csv,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.2577,160.8,"ok(tol, max_rel=5.0e-14)"
-1m,1000000,groupby,csv,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.2472,144.7,"ok(tol, max_rel=5.0e-14)"
-1m,1000000,groupby,csv,duckdb,8,2 5 6 7 17 18 19 20,0,4,timed,0.241,144.5,"ok(tol, max_rel=5.0e-14)"
-1m,1000000,groupby,csv,duckdb,8,2 5 6 7 17 18 19 20,0,5,timed,0.2446,145.2,"ok(tol, max_rel=5.0e-14)"
-1m,1000000,groupby,csv,polars,1,16,0,0,warmup,0.2926,141.5,"ok(tol, max_rel=4.2e-16)"
-1m,1000000,groupby,csv,polars,1,16,0,1,timed,0.277,141.2,"ok(tol, max_rel=4.2e-16)"
-1m,1000000,groupby,csv,polars,1,16,0,2,timed,0.2781,141.5,"ok(tol, max_rel=4.2e-16)"
-1m,1000000,groupby,csv,polars,1,16,0,3,timed,0.279,141.5,"ok(tol, max_rel=4.2e-16)"
-1m,1000000,groupby,csv,polars,1,16,0,4,timed,0.2765,141.5,"ok(tol, max_rel=4.2e-16)"
-1m,1000000,groupby,csv,polars,1,16,0,5,timed,0.2768,141.4,"ok(tol, max_rel=4.2e-16)"
-1m,1000000,groupby,csv,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.2229,169.0,"ok(tol, max_rel=5.2e-14)"
-1m,1000000,groupby,csv,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.2277,169.5,"ok(tol, max_rel=5.2e-14)"
-1m,1000000,groupby,csv,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.2313,170.8,"ok(tol, max_rel=5.2e-14)"
-1m,1000000,groupby,csv,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.226,171.5,"ok(tol, max_rel=5.2e-14)"
-1m,1000000,groupby,csv,polars,8,2 5 6 7 17 18 19 20,0,4,timed,0.2207,173.2,"ok(tol, max_rel=5.2e-14)"
-1m,1000000,groupby,csv,polars,8,2 5 6 7 17 18 19 20,0,5,timed,0.2258,172.2,"ok(tol, max_rel=5.2e-14)"
-20m,20000000,asof,parquet,bts,1,16,0,0,warmup,5.1775,1266.9,reference
-20m,20000000,asof,parquet,bts,1,16,0,1,timed,5.1819,1267.0,reference
-20m,20000000,asof,parquet,bts,1,16,0,2,timed,5.1797,1267.0,reference
-20m,20000000,asof,parquet,bts,1,16,0,3,timed,5.2656,1267.0,reference
-20m,20000000,asof,parquet,duckdb,1,16,0,0,warmup,12.1638,3466.8,exact
-20m,20000000,asof,parquet,duckdb,1,16,0,1,timed,12.2618,2957.0,exact
-20m,20000000,asof,parquet,duckdb,1,16,0,2,timed,12.1982,2941.8,exact
-20m,20000000,asof,parquet,duckdb,1,16,0,3,timed,12.1813,3170.0,exact
-20m,20000000,asof,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,1.9169,3125.8,exact
-20m,20000000,asof,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,1.9481,3064.0,exact
-20m,20000000,asof,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,2.0431,3180.8,exact
-20m,20000000,asof,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,2.0488,3053.5,exact
-20m,20000000,asof,parquet,polars,1,16,0,0,warmup,4.6462,284.6,exact
-20m,20000000,asof,parquet,polars,1,16,0,1,timed,4.7019,281.4,exact
-20m,20000000,asof,parquet,polars,1,16,0,2,timed,4.8006,286.9,exact
-20m,20000000,asof,parquet,polars,1,16,0,3,timed,5.1032,285.0,exact
-20m,20000000,asof,parquet,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.938,724.5,exact
-20m,20000000,asof,parquet,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.955,731.2,exact
-20m,20000000,asof,parquet,polars,8,2 5 6 7 17 18 19 20,0,2,timed,1.2392,727.8,exact
-20m,20000000,asof,parquet,polars,8,2 5 6 7 17 18 19 20,0,3,timed,1.309,762.0,exact
-20m,20000000,asof,csv,bts,1,16,0,0,warmup,11.8958,1646.0,reference
-20m,20000000,asof,csv,bts,1,16,0,1,timed,11.8587,1646.0,reference
-20m,20000000,asof,csv,bts,1,16,0,2,timed,11.8681,1646.1,reference
-20m,20000000,asof,csv,bts,1,16,0,3,timed,11.8217,1646.1,reference
-20m,20000000,asof,csv,duckdb,1,16,0,0,warmup,21.1629,3753.0,exact
-20m,20000000,asof,csv,duckdb,1,16,0,1,timed,21.248,3646.4,exact
-20m,20000000,asof,csv,duckdb,1,16,0,2,timed,21.2567,3766.8,exact
-20m,20000000,asof,csv,duckdb,1,16,0,3,timed,21.259,3645.8,exact
-20m,20000000,asof,csv,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,3.2184,4026.1,exact
-20m,20000000,asof,csv,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,3.2072,3876.1,exact
-20m,20000000,asof,csv,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,3.3633,4171.9,exact
-20m,20000000,asof,csv,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,3.2674,4069.4,exact
-20m,20000000,asof,csv,polars,1,16,0,0,warmup,37.7821,497.3,exact
-20m,20000000,asof,csv,polars,1,16,0,1,timed,38.038,496.3,exact
-20m,20000000,asof,csv,polars,1,16,0,2,timed,38.2045,498.4,exact
-20m,20000000,asof,csv,polars,1,16,0,3,timed,37.986,495.8,exact
-20m,20000000,asof,csv,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,5.446,1637.1,exact
-20m,20000000,asof,csv,polars,8,2 5 6 7 17 18 19 20,0,1,timed,5.5136,1631.3,exact
-20m,20000000,asof,csv,polars,8,2 5 6 7 17 18 19 20,0,2,timed,6.2322,1638.1,exact
-20m,20000000,asof,csv,polars,8,2 5 6 7 17 18 19 20,0,3,timed,6.263,1668.4,exact
-20m,20000000,asof_by,parquet,bts,1,16,0,0,warmup,7.1849,1689.1,reference
-20m,20000000,asof_by,parquet,bts,1,16,0,1,timed,7.1229,1689.1,reference
-20m,20000000,asof_by,parquet,bts,1,16,0,2,timed,7.3868,1689.1,reference
-20m,20000000,asof_by,parquet,bts,1,16,0,3,timed,7.1824,1689.1,reference
-20m,20000000,asof_by,parquet,duckdb,1,16,0,0,warmup,21.8076,4211.6,exact
-20m,20000000,asof_by,parquet,duckdb,1,16,0,1,timed,22.3496,4210.7,exact
-20m,20000000,asof_by,parquet,duckdb,1,16,0,2,timed,21.7244,4217.7,exact
-20m,20000000,asof_by,parquet,duckdb,1,16,0,3,timed,22.046,4206.9,exact
-20m,20000000,asof_by,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,3.6121,4533.8,exact
-20m,20000000,asof_by,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,3.687,4635.7,exact
-20m,20000000,asof_by,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,4.8086,4665.3,exact
-20m,20000000,asof_by,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,4.4363,4649.5,exact
-20m,20000000,asof_by,parquet,polars,1,16,0,0,warmup,8.4416,2860.6,exact
-20m,20000000,asof_by,parquet,polars,1,16,0,1,timed,7.793,2860.4,exact
-20m,20000000,asof_by,parquet,polars,1,16,0,2,timed,9.2555,2860.9,exact
-20m,20000000,asof_by,parquet,polars,1,16,0,3,timed,11.2225,2848.4,exact
-20m,20000000,asof_by,parquet,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,1.7136,3313.3,exact
-20m,20000000,asof_by,parquet,polars,8,2 5 6 7 17 18 19 20,0,1,timed,1.8182,3308.6,exact
-20m,20000000,asof_by,parquet,polars,8,2 5 6 7 17 18 19 20,0,2,timed,2.1756,3300.9,exact
-20m,20000000,asof_by,parquet,polars,8,2 5 6 7 17 18 19 20,0,3,timed,2.7472,3305.3,exact
-20m,20000000,asof_by,csv,bts,1,16,0,0,warmup,14.6356,2180.1,reference
-20m,20000000,asof_by,csv,bts,1,16,0,1,timed,15.2106,2180.1,reference
-20m,20000000,asof_by,csv,bts,1,16,0,2,timed,14.7586,2180.1,reference
-20m,20000000,asof_by,csv,bts,1,16,0,3,timed,14.4698,2180.1,reference
-20m,20000000,asof_by,csv,duckdb,1,16,0,0,warmup,31.8324,4940.0,exact
-20m,20000000,asof_by,csv,duckdb,1,16,0,1,timed,31.8065,4941.5,exact
-20m,20000000,asof_by,csv,duckdb,1,16,0,2,timed,32.0939,4945.1,exact
-20m,20000000,asof_by,csv,duckdb,1,16,0,3,timed,31.9913,4942.9,exact
-20m,20000000,asof_by,csv,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,5.0183,5292.9,exact
-20m,20000000,asof_by,csv,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,5.0184,5404.6,exact
-20m,20000000,asof_by,csv,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,5.4105,5290.2,exact
-20m,20000000,asof_by,csv,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,5.8004,5330.9,exact
-20m,20000000,asof_by,csv,polars,1,16,0,0,warmup,41.5138,2807.8,exact
-20m,20000000,asof_by,csv,polars,1,16,0,1,timed,41.6101,2819.3,exact
-20m,20000000,asof_by,csv,polars,1,16,0,2,timed,41.5921,2808.9,exact
-20m,20000000,asof_by,csv,polars,1,16,0,3,timed,41.8637,2810.9,exact
-20m,20000000,asof_by,csv,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,6.6463,3305.8,exact
-20m,20000000,asof_by,csv,polars,8,2 5 6 7 17 18 19 20,0,1,timed,6.5584,3299.3,exact
-20m,20000000,asof_by,csv,polars,8,2 5 6 7 17 18 19 20,0,2,timed,7.901,3328.6,exact
-20m,20000000,asof_by,csv,polars,8,2 5 6 7 17 18 19 20,0,3,timed,7.9403,3325.6,exact
-20m,20000000,bars,parquet,bts,1,16,0,0,warmup,1.846,1140.4,reference
-20m,20000000,bars,parquet,bts,1,16,0,1,timed,1.8277,1140.4,reference
-20m,20000000,bars,parquet,bts,1,16,0,2,timed,1.83,1140.5,reference
-20m,20000000,bars,parquet,bts,1,16,0,3,timed,1.8312,1140.5,reference
-20m,20000000,bars,parquet,duckdb,1,16,0,0,warmup,1.8124,267.4,exact
-20m,20000000,bars,parquet,duckdb,1,16,0,1,timed,1.8032,264.0,exact
-20m,20000000,bars,parquet,duckdb,1,16,0,2,timed,1.831,270.4,exact
-20m,20000000,bars,parquet,duckdb,1,16,0,3,timed,1.801,255.7,exact
-20m,20000000,bars,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.509,373.3,exact
-20m,20000000,bars,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.4944,366.3,exact
-20m,20000000,bars,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.503,355.5,exact
-20m,20000000,bars,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.5002,367.1,exact
-20m,20000000,bars,parquet,polars,1,7,0,0,warmup,1.4394,261.3,exact
-20m,20000000,bars,parquet,polars,1,7,0,1,timed,1.4605,254.7,exact
-20m,20000000,bars,parquet,polars,1,7,0,2,timed,1.4742,258.0,exact
-20m,20000000,bars,parquet,polars,1,7,0,3,timed,1.6201,255.1,exact
-20m,20000000,bars,parquet,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.4455,648.0,exact
-20m,20000000,bars,parquet,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.4521,657.7,exact
-20m,20000000,bars,parquet,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.456,656.9,exact
-20m,20000000,bars,parquet,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.459,653.1,exact
-20m,20000000,bars,csv,bts,1,16,0,0,warmup,5.8541,1695.8,reference
-20m,20000000,bars,csv,bts,1,16,0,1,timed,5.8702,1695.7,reference
-20m,20000000,bars,csv,bts,1,16,0,2,timed,5.8534,1695.7,reference
-20m,20000000,bars,csv,bts,1,16,0,3,timed,5.8714,1695.7,reference
-20m,20000000,bars,csv,duckdb,1,16,0,0,warmup,6.7983,973.5,exact
-20m,20000000,bars,csv,duckdb,1,16,0,1,timed,6.8044,973.7,exact
-20m,20000000,bars,csv,duckdb,1,16,0,2,timed,6.8056,973.3,exact
-20m,20000000,bars,csv,duckdb,1,16,0,3,timed,6.8038,973.2,exact
-20m,20000000,bars,csv,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,1.2176,980.3,exact
-20m,20000000,bars,csv,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,1.1874,968.2,exact
-20m,20000000,bars,csv,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,1.1992,920.7,exact
-20m,20000000,bars,csv,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,1.2267,950.6,exact
-20m,20000000,bars,csv,polars,1,7,0,0,warmup,18.6684,325.9,exact
-20m,20000000,bars,csv,polars,1,7,0,1,timed,18.6749,325.3,exact
-20m,20000000,bars,csv,polars,1,7,0,2,timed,18.6428,323.5,exact
-20m,20000000,bars,csv,polars,1,7,0,3,timed,18.6139,326.2,exact
-20m,20000000,bars,csv,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,3.531,946.2,exact
-20m,20000000,bars,csv,polars,8,2 5 6 7 17 18 19 20,0,1,timed,3.3362,949.2,exact
-20m,20000000,bars,csv,polars,8,2 5 6 7 17 18 19 20,0,2,timed,3.268,951.8,exact
-20m,20000000,bars,csv,polars,8,2 5 6 7 17 18 19 20,0,3,timed,3.4078,951.4,exact
-20m,20000000,rolling,parquet,bts,1,16,0,0,warmup,8.0605,2428.9,reference
-20m,20000000,rolling,parquet,bts,1,16,0,1,timed,8.0318,2429.0,reference
-20m,20000000,rolling,parquet,bts,1,16,0,2,timed,8.0519,2429.0,reference
-20m,20000000,rolling,parquet,bts,1,16,0,3,timed,8.0242,2429.0,reference
-20m,20000000,rolling,parquet,duckdb,1,16,0,0,warmup,27.7675,2135.5,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,duckdb,1,16,0,1,timed,27.8711,2138.4,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,duckdb,1,16,0,2,timed,27.7129,2140.2,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,duckdb,1,16,0,3,timed,27.703,2140.4,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,4.119,2929.7,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,5.5768,2918.4,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,10.1613,3025.5,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,9.2377,2902.2,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,polars,1,16,0,0,warmup,6.4757,280.6,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,polars,1,16,0,1,timed,8.7458,280.7,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,polars,1,16,0,2,timed,11.2554,280.7,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,polars,1,16,0,3,timed,11.6828,280.6,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,1.2663,903.9,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,polars,8,2 5 6 7 17 18 19 20,0,1,timed,1.2659,947.4,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,polars,8,2 5 6 7 17 18 19 20,0,2,timed,4.0699,955.8,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,parquet,polars,8,2 5 6 7 17 18 19 20,0,3,timed,2.9166,951.8,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,bts,1,16,0,0,warmup,16.3893,2425.7,reference
-20m,20000000,rolling,csv,bts,1,16,0,1,timed,16.1551,2425.7,reference
-20m,20000000,rolling,csv,bts,1,16,0,2,timed,13.9258,2425.7,reference
-20m,20000000,rolling,csv,bts,1,16,0,3,timed,15.1457,2425.7,reference
-20m,20000000,rolling,csv,duckdb,1,16,0,0,warmup,32.2217,2800.7,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,duckdb,1,16,0,1,timed,32.1783,2763.6,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,duckdb,1,16,0,2,timed,32.3589,2797.5,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,duckdb,1,16,0,3,timed,32.4519,2796.7,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,4.74,3554.1,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,8.0529,3518.4,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,17.7752,3561.8,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,4.8234,3625.5,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,polars,1,16,0,0,warmup,23.224,456.5,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,polars,1,16,0,1,timed,23.4644,459.7,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,polars,1,16,0,2,timed,24.222,455.6,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,polars,1,16,0,3,timed,25.0279,457.5,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,3.9167,953.7,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,polars,8,2 5 6 7 17 18 19 20,0,1,timed,9.1906,945.3,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,polars,8,2 5 6 7 17 18 19 20,0,2,timed,7.5966,959.8,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,rolling,csv,polars,8,2 5 6 7 17 18 19 20,0,3,timed,6.2809,1204.1,"ok(tol, max_rel=1.5e-15)"
-20m,20000000,groupby,parquet,bts,1,16,0,0,warmup,0.9746,655.7,reference
-20m,20000000,groupby,parquet,bts,1,16,0,1,timed,0.9521,655.7,reference
-20m,20000000,groupby,parquet,bts,1,16,0,2,timed,0.9547,655.8,reference
-20m,20000000,groupby,parquet,bts,1,16,0,3,timed,0.9585,655.7,reference
-20m,20000000,groupby,parquet,duckdb,1,16,0,0,warmup,0.4202,153.3,exact
-20m,20000000,groupby,parquet,duckdb,1,16,0,1,timed,0.4165,153.5,exact
-20m,20000000,groupby,parquet,duckdb,1,16,0,2,timed,0.4147,151.2,exact
-20m,20000000,groupby,parquet,duckdb,1,16,0,3,timed,0.4175,153.3,exact
-20m,20000000,groupby,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.1968,166.5,"ok(tol, max_rel=2.7e-13)"
-20m,20000000,groupby,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.2007,168.7,"ok(tol, max_rel=2.7e-13)"
-20m,20000000,groupby,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.2004,167.2,"ok(tol, max_rel=2.7e-13)"
-20m,20000000,groupby,parquet,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.1956,168.5,"ok(tol, max_rel=2.7e-13)"
-20m,20000000,groupby,parquet,polars,1,16,0,0,warmup,0.5538,129.3,"ok(tol, max_rel=1.8e-14)"
-20m,20000000,groupby,parquet,polars,1,16,0,1,timed,0.5465,125.4,"ok(tol, max_rel=1.8e-14)"
-20m,20000000,groupby,parquet,polars,1,16,0,2,timed,0.5502,129.4,"ok(tol, max_rel=1.8e-14)"
-20m,20000000,groupby,parquet,polars,1,16,0,3,timed,0.5474,129.3,"ok(tol, max_rel=1.8e-14)"
-20m,20000000,groupby,parquet,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.2564,314.9,"ok(tol, max_rel=2.6e-13)"
-20m,20000000,groupby,parquet,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.2662,323.9,"ok(tol, max_rel=2.6e-13)"
-20m,20000000,groupby,parquet,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.2583,320.3,"ok(tol, max_rel=2.6e-13)"
-20m,20000000,groupby,parquet,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.2548,315.2,"ok(tol, max_rel=2.6e-13)"
-20m,20000000,groupby,csv,bts,1,16,0,0,warmup,3.6763,1390.7,reference
-20m,20000000,groupby,csv,bts,1,16,0,1,timed,3.6587,1390.8,reference
-20m,20000000,groupby,csv,bts,1,16,0,2,timed,3.6507,1390.7,reference
-20m,20000000,groupby,csv,bts,1,16,0,3,timed,3.667,1390.7,reference
-20m,20000000,groupby,csv,duckdb,1,16,0,0,warmup,3.6941,820.1,exact
-20m,20000000,groupby,csv,duckdb,1,16,0,1,timed,3.6909,820.1,exact
-20m,20000000,groupby,csv,duckdb,1,16,0,2,timed,3.6943,820.2,exact
-20m,20000000,groupby,csv,duckdb,1,16,0,3,timed,3.6998,820.1,exact
-20m,20000000,groupby,csv,duckdb,8,2 5 6 7 17 18 19 20,0,0,warmup,0.7588,956.1,"ok(tol, max_rel=2.9e-13)"
-20m,20000000,groupby,csv,duckdb,8,2 5 6 7 17 18 19 20,0,1,timed,0.7442,1007.7,"ok(tol, max_rel=2.9e-13)"
-20m,20000000,groupby,csv,duckdb,8,2 5 6 7 17 18 19 20,0,2,timed,0.7498,1007.9,"ok(tol, max_rel=2.9e-13)"
-20m,20000000,groupby,csv,duckdb,8,2 5 6 7 17 18 19 20,0,3,timed,0.7419,956.1,"ok(tol, max_rel=2.9e-13)"
-20m,20000000,groupby,csv,polars,1,16,0,0,warmup,1.9999,286.9,"ok(tol, max_rel=4.2e-16)"
-20m,20000000,groupby,csv,polars,1,16,0,1,timed,2.0028,287.5,"ok(tol, max_rel=4.2e-16)"
-20m,20000000,groupby,csv,polars,1,16,0,2,timed,2.0059,288.0,"ok(tol, max_rel=4.2e-16)"
-20m,20000000,groupby,csv,polars,1,16,0,3,timed,2.053,287.4,"ok(tol, max_rel=4.2e-16)"
-20m,20000000,groupby,csv,polars,8,2 5 6 7 17 18 19 20,0,0,warmup,0.5535,871.4,"ok(tol, max_rel=2.8e-13)"
-20m,20000000,groupby,csv,polars,8,2 5 6 7 17 18 19 20,0,1,timed,0.5466,879.3,"ok(tol, max_rel=2.8e-13)"
-20m,20000000,groupby,csv,polars,8,2 5 6 7 17 18 19 20,0,2,timed,0.5507,882.1,"ok(tol, max_rel=2.8e-13)"
-20m,20000000,groupby,csv,polars,8,2 5 6 7 17 18 19 20,0,3,timed,0.5682,907.5,"ok(tol, max_rel=2.8e-13)"
+size,op,in_format,out_format,engine,threads,rep,wall_s,peak_rss_mb,rows,rows_match
+20m,groupby,parquet,parquet,bts,1,1,0.2686,237.0,500,exact
+20m,groupby,parquet,parquet,bts,1,2,0.2666,237.0,500,exact
+20m,groupby,parquet,parquet,bts,1,3,0.2716,237.0,500,exact
+20m,groupby,parquet,parquet,duckdb,1,1,0.4115,154.7,500,exact
+20m,groupby,parquet,parquet,duckdb,1,2,0.4118,152.7,500,exact
+20m,groupby,parquet,parquet,duckdb,1,3,0.4118,152.6,500,exact
+20m,groupby,parquet,parquet,polars,1,1,0.539,124.3,500,exact
+20m,groupby,parquet,parquet,polars,1,2,0.5407,128.5,500,exact
+20m,groupby,parquet,parquet,polars,1,3,0.5391,128.6,500,exact
+20m,groupby,parquet,parquet,bts,8,1,0.1988,327.0,500,exact
+20m,groupby,parquet,parquet,bts,8,2,0.1874,326.8,500,exact
+20m,groupby,parquet,parquet,bts,8,3,0.1822,327.3,500,exact
+20m,groupby,parquet,parquet,duckdb,8,1,0.1915,168.2,500,exact
+20m,groupby,parquet,parquet,duckdb,8,2,0.1941,166.5,500,exact
+20m,groupby,parquet,parquet,duckdb,8,3,0.1936,167.9,500,exact
+20m,groupby,parquet,parquet,polars,8,1,0.253,305.7,500,exact
+20m,groupby,parquet,parquet,polars,8,2,0.2503,311.3,500,exact
+20m,groupby,parquet,parquet,polars,8,3,0.2517,314.2,500,exact
+20m,bars,parquet,parquet,bts,1,1,0.6191,258.5,167000,exact
+20m,bars,parquet,parquet,bts,1,2,0.622,258.5,167000,exact
+20m,bars,parquet,parquet,bts,1,3,0.6194,258.4,167000,exact
+20m,bars,parquet,parquet,duckdb,1,1,1.7333,276.8,167000,exact
+20m,bars,parquet,parquet,duckdb,1,2,1.7336,280.6,167000,exact
+20m,bars,parquet,parquet,duckdb,1,3,1.7335,277.9,167000,exact
+20m,bars,parquet,parquet,polars,1,1,1.4215,251.9,167000,exact
+20m,bars,parquet,parquet,polars,1,2,1.4179,255.0,167000,exact
+20m,bars,parquet,parquet,polars,1,3,1.4171,252.1,167000,exact
+20m,bars,parquet,parquet,bts,8,1,0.3029,524.5,167000,exact
+20m,bars,parquet,parquet,bts,8,2,0.3012,515.3,167000,exact
+20m,bars,parquet,parquet,bts,8,3,0.3012,515.0,167000,exact
+20m,bars,parquet,parquet,duckdb,8,1,0.4356,365.6,167000,exact
+20m,bars,parquet,parquet,duckdb,8,2,0.4461,362.0,167000,exact
+20m,bars,parquet,parquet,duckdb,8,3,0.4327,361.8,167000,exact
+20m,bars,parquet,parquet,polars,8,1,0.4342,650.4,167000,exact
+20m,bars,parquet,parquet,polars,8,2,0.4301,642.5,167000,exact
+20m,bars,parquet,parquet,polars,8,3,0.4314,654.1,167000,exact
+20m,asof,parquet,parquet,bts,1,1,3.1287,953.8,20000000,exact
+20m,asof,parquet,parquet,bts,1,2,3.1288,953.8,20000000,exact
+20m,asof,parquet,parquet,bts,1,3,3.133,953.7,20000000,exact
+20m,asof,parquet,parquet,duckdb,1,1,6.6268,3152.0,20000000,exact
+20m,asof,parquet,parquet,duckdb,1,2,6.6334,2894.8,20000000,exact
+20m,asof,parquet,parquet,duckdb,1,3,6.6259,3408.1,20000000,exact
+20m,asof,parquet,parquet,polars,1,1,2.0047,309.7,20000000,exact
+20m,asof,parquet,parquet,polars,1,2,2.0232,304.6,20000000,exact
+20m,asof,parquet,parquet,polars,1,3,2.0225,304.2,20000000,exact
+20m,asof,parquet,parquet,bts,8,1,1.5448,1299.8,20000000,exact
+20m,asof,parquet,parquet,bts,8,2,1.5643,1274.1,20000000,exact
+20m,asof,parquet,parquet,bts,8,3,1.5439,1281.5,20000000,exact
+20m,asof,parquet,parquet,duckdb,8,1,1.2124,2973.8,20000000,exact
+20m,asof,parquet,parquet,duckdb,8,2,1.2382,3047.1,20000000,exact
+20m,asof,parquet,parquet,duckdb,8,3,1.2444,3043.8,20000000,exact
+20m,asof,parquet,parquet,polars,8,1,0.4863,723.2,20000000,exact
+20m,asof,parquet,parquet,polars,8,2,0.4821,726.7,20000000,exact
+20m,asof,parquet,parquet,polars,8,3,0.4837,714.5,20000000,exact
+20m,asof_by,parquet,parquet,bts,1,1,4.4981,1799.3,20000000,exact
+20m,asof_by,parquet,parquet,bts,1,2,4.4993,1799.3,20000000,exact
+20m,asof_by,parquet,parquet,bts,1,3,4.5056,1799.4,20000000,exact
+20m,asof_by,parquet,parquet,duckdb,1,1,16.2427,4231.1,20000000,exact
+20m,asof_by,parquet,parquet,duckdb,1,2,16.2931,4203.8,20000000,exact
+20m,asof_by,parquet,parquet,duckdb,1,3,16.3425,4236.3,20000000,exact
+20m,asof_by,parquet,parquet,polars,1,1,5.2686,2859.0,20000000,exact
+20m,asof_by,parquet,parquet,polars,1,2,5.2697,2859.4,20000000,exact
+20m,asof_by,parquet,parquet,polars,1,3,5.2864,2858.0,20000000,exact
+20m,asof_by,parquet,parquet,bts,8,1,2.0519,2137.7,20000000,exact
+20m,asof_by,parquet,parquet,bts,8,2,2.0502,2140.1,20000000,exact
+20m,asof_by,parquet,parquet,bts,8,3,2.052,2141.8,20000000,exact
+20m,asof_by,parquet,parquet,duckdb,8,1,2.9691,4488.1,20000000,exact
+20m,asof_by,parquet,parquet,duckdb,8,2,2.976,4583.6,20000000,exact
+20m,asof_by,parquet,parquet,duckdb,8,3,3.0188,4578.2,20000000,exact
+20m,asof_by,parquet,parquet,polars,8,1,1.357,3301.4,20000000,exact
+20m,asof_by,parquet,parquet,polars,8,2,1.3425,3300.5,20000000,exact
+20m,asof_by,parquet,parquet,polars,8,3,1.3186,3303.7,20000000,exact
+20m,rolling,parquet,parquet,bts,1,1,4.1944,1387.7,20000000,exact
+20m,rolling,parquet,parquet,bts,1,2,4.1972,1387.5,20000000,exact
+20m,rolling,parquet,parquet,bts,1,3,4.2021,1387.7,20000000,exact
+20m,rolling,parquet,parquet,duckdb,1,1,15.1637,2156.1,20000000,exact
+20m,rolling,parquet,parquet,duckdb,1,2,15.24,2165.4,20000000,exact
+20m,rolling,parquet,parquet,duckdb,1,3,15.2073,2160.4,20000000,exact
+20m,rolling,parquet,parquet,polars,1,1,2.6584,245.6,20000000,exact
+20m,rolling,parquet,parquet,polars,1,2,2.6549,245.5,20000000,exact
+20m,rolling,parquet,parquet,polars,1,3,2.6359,219.9,20000000,exact
+20m,rolling,parquet,parquet,bts,8,1,1.8269,1932.0,20000000,exact
+20m,rolling,parquet,parquet,bts,8,2,1.8281,1923.1,20000000,exact
+20m,rolling,parquet,parquet,bts,8,3,1.8232,1926.1,20000000,exact
+20m,rolling,parquet,parquet,duckdb,8,1,2.4499,2651.5,20000000,exact
+20m,rolling,parquet,parquet,duckdb,8,2,2.4869,2627.4,20000000,exact
+20m,rolling,parquet,parquet,duckdb,8,3,2.4425,2676.1,20000000,exact
+20m,rolling,parquet,parquet,polars,8,1,0.5862,796.3,20000000,exact
+20m,rolling,parquet,parquet,polars,8,2,0.5941,833.8,20000000,exact
+20m,rolling,parquet,parquet,polars,8,3,0.6055,832.5,20000000,exact
+20m,groupby,parquet,csv,bts,1,1,0.2718,237.0,500,exact
+20m,groupby,parquet,csv,bts,1,2,0.2702,237.0,500,exact
+20m,groupby,parquet,csv,bts,1,3,0.2694,237.0,500,exact
+20m,groupby,parquet,csv,duckdb,1,1,0.4143,152.2,500,exact
+20m,groupby,parquet,csv,duckdb,1,2,0.4134,152.2,500,exact
+20m,groupby,parquet,csv,duckdb,1,3,0.4144,152.3,500,exact
+20m,groupby,parquet,csv,polars,1,1,0.5615,126.1,500,exact
+20m,groupby,parquet,csv,polars,1,2,0.5458,126.3,500,exact
+20m,groupby,parquet,csv,polars,1,3,0.5482,128.2,500,exact
+20m,groupby,parquet,csv,bts,8,1,0.1852,326.8,500,exact
+20m,groupby,parquet,csv,bts,8,2,0.1834,327.0,500,exact
+20m,groupby,parquet,csv,bts,8,3,0.184,327.5,500,exact
+20m,groupby,parquet,csv,duckdb,8,1,0.1927,165.5,500,exact
+20m,groupby,parquet,csv,duckdb,8,2,0.197,166.5,500,exact
+20m,groupby,parquet,csv,duckdb,8,3,0.1996,167.6,500,exact
+20m,groupby,parquet,csv,polars,8,1,0.2576,318.5,500,exact
+20m,groupby,parquet,csv,polars,8,2,0.2561,317.1,500,exact
+20m,groupby,parquet,csv,polars,8,3,0.2614,315.9,500,exact
+20m,bars,parquet,csv,bts,1,1,0.6284,258.6,167000,exact
+20m,bars,parquet,csv,bts,1,2,0.6306,258.4,167000,exact
+20m,bars,parquet,csv,bts,1,3,0.6289,258.4,167000,exact
+20m,bars,parquet,csv,duckdb,1,1,1.8226,264.5,167000,exact
+20m,bars,parquet,csv,duckdb,1,2,1.825,272.6,167000,exact
+20m,bars,parquet,csv,duckdb,1,3,1.8226,276.2,167000,exact
+20m,bars,parquet,csv,polars,1,1,1.4703,248.3,167000,exact
+20m,bars,parquet,csv,polars,1,2,1.4499,252.6,167000,exact
+20m,bars,parquet,csv,polars,1,3,1.4351,252.9,167000,exact
+20m,bars,parquet,csv,bts,8,1,0.2982,515.5,167000,exact
+20m,bars,parquet,csv,bts,8,2,0.303,515.3,167000,exact
+20m,bars,parquet,csv,bts,8,3,0.2941,524.3,167000,exact
+20m,bars,parquet,csv,duckdb,8,1,0.5121,371.3,167000,exact
+20m,bars,parquet,csv,duckdb,8,2,0.4955,364.3,167000,exact
+20m,bars,parquet,csv,duckdb,8,3,0.5041,376.4,167000,exact
+20m,bars,parquet,csv,polars,8,1,0.4505,650.3,167000,exact
+20m,bars,parquet,csv,polars,8,2,0.4486,651.6,167000,exact
+20m,bars,parquet,csv,polars,8,3,0.4613,633.9,167000,exact
+20m,asof,parquet,csv,bts,1,1,3.5195,1267.7,20000000,exact
+20m,asof,parquet,csv,bts,1,2,3.5013,1267.5,20000000,exact
+20m,asof,parquet,csv,bts,1,3,3.5073,1267.5,20000000,exact
+20m,asof,parquet,csv,duckdb,1,1,12.1308,3247.4,20000000,exact
+20m,asof,parquet,csv,duckdb,1,2,12.1441,3089.4,20000000,exact
+20m,asof,parquet,csv,duckdb,1,3,12.1189,3175.1,20000000,exact
+20m,asof,parquet,csv,polars,1,1,4.5905,280.6,20000000,exact
+20m,asof,parquet,csv,polars,1,2,4.5917,282.6,20000000,exact
+20m,asof,parquet,csv,polars,1,3,4.5807,284.8,20000000,exact
+20m,asof,parquet,csv,bts,8,1,1.6637,1583.9,20000000,exact
+20m,asof,parquet,csv,bts,8,2,1.6716,1593.4,20000000,exact
+20m,asof,parquet,csv,bts,8,3,1.6545,1596.3,20000000,exact
+20m,asof,parquet,csv,duckdb,8,1,1.8208,3056.7,20000000,exact
+20m,asof,parquet,csv,duckdb,8,2,1.8426,3190.7,20000000,exact
+20m,asof,parquet,csv,duckdb,8,3,1.837,3216.2,20000000,exact
+20m,asof,parquet,csv,polars,8,1,0.8759,727.3,20000000,exact
+20m,asof,parquet,csv,polars,8,2,0.8527,726.3,20000000,exact
+20m,asof,parquet,csv,polars,8,3,0.8623,724.5,20000000,exact
+20m,asof_by,parquet,csv,bts,1,1,4.7212,1799.2,20000000,exact
+20m,asof_by,parquet,csv,bts,1,2,4.7323,1799.3,20000000,exact
+20m,asof_by,parquet,csv,bts,1,3,4.7412,1799.4,20000000,exact
+20m,asof_by,parquet,csv,duckdb,1,1,21.5326,4254.6,20000000,exact
+20m,asof_by,parquet,csv,duckdb,1,2,21.4846,4215.8,20000000,exact
+20m,asof_by,parquet,csv,duckdb,1,3,21.5249,4225.2,20000000,exact
+20m,asof_by,parquet,csv,polars,1,1,7.6615,2860.5,20000000,exact
+20m,asof_by,parquet,csv,polars,1,2,7.6358,2859.7,20000000,exact
+20m,asof_by,parquet,csv,polars,1,3,7.6418,2859.3,20000000,exact
+20m,asof_by,parquet,csv,bts,8,1,2.1767,2149.9,20000000,exact
+20m,asof_by,parquet,csv,bts,8,2,2.1344,2143.8,20000000,exact
+20m,asof_by,parquet,csv,bts,8,3,2.2045,2141.9,20000000,exact
+20m,asof_by,parquet,csv,duckdb,8,1,3.6403,4642.1,20000000,exact
+20m,asof_by,parquet,csv,duckdb,8,2,3.6751,4641.9,20000000,exact
+20m,asof_by,parquet,csv,duckdb,8,3,3.6247,4593.0,20000000,exact
+20m,asof_by,parquet,csv,polars,8,1,1.7397,3301.1,20000000,exact
+20m,asof_by,parquet,csv,polars,8,2,1.6712,3308.4,20000000,exact
+20m,asof_by,parquet,csv,polars,8,3,1.6255,3301.8,20000000,exact
+20m,rolling,parquet,csv,bts,1,1,5.7157,2426.5,20000000,exact
+20m,rolling,parquet,csv,bts,1,2,5.7578,2426.2,20000000,exact
+20m,rolling,parquet,csv,bts,1,3,5.7293,2426.3,20000000,exact
+20m,rolling,parquet,csv,duckdb,1,1,27.4211,2139.4,20000000,exact
+20m,rolling,parquet,csv,duckdb,1,2,27.4979,2134.1,20000000,exact
+20m,rolling,parquet,csv,duckdb,1,3,27.3902,2134.1,20000000,exact
+20m,rolling,parquet,csv,polars,1,1,6.4275,234.3,20000000,exact
+20m,rolling,parquet,csv,polars,1,2,6.3832,236.6,20000000,exact
+20m,rolling,parquet,csv,polars,1,3,6.4122,234.3,20000000,exact
+20m,rolling,parquet,csv,bts,8,1,2.1575,2834.3,20000000,exact
+20m,rolling,parquet,csv,bts,8,2,2.1718,2834.8,20000000,exact
+20m,rolling,parquet,csv,bts,8,3,2.1871,2872.7,20000000,exact
+20m,rolling,parquet,csv,duckdb,8,1,3.9771,2999.5,20000000,exact
+20m,rolling,parquet,csv,duckdb,8,2,3.9415,2935.5,20000000,exact
+20m,rolling,parquet,csv,duckdb,8,3,3.9413,2877.2,20000000,exact
+20m,rolling,parquet,csv,polars,8,1,1.1406,937.2,20000000,exact
+20m,rolling,parquet,csv,polars,8,2,1.1532,932.6,20000000,exact
+20m,rolling,parquet,csv,polars,8,3,1.1417,923.2,20000000,exact

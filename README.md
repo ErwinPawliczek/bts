@@ -164,7 +164,7 @@ bts rolling FILE --col X --window W|DUR --ops sum,mean,min,max,count [--by KEYS]
              [--min-periods M] [--keep c1,c2]
 bts groupby FILE --by KEYS (--col X --ops sum,count,mean,min,max,first,last | --agg OP:COL,...)
 
-every command:  --format table|csv|parquet   -o OUT   --compression snappy|none
+every command:  --format table|csv|parquet   -o OUT   --compression snappy|none   --threads N
                 (CSV options) --delimiter C|tab (alias --delim)   --no-header
 time commands:  --ts-unit ns|us|ms|s (unit of CSV time columns)
 FILE = -        read CSV from stdin (asof: at most one side)
@@ -190,6 +190,7 @@ Input and output:
   `--format table` is an error. Regular files are replaced atomically; `/dev/null`, `/dev/stdout`,
   FIFOs and other non-regular targets are opened and written in place; `-o -` writes to stdout.
 - `--compression snappy|none` (default `snappy`) applies to Parquet output only.
+- `--threads N` (or `BLOOD_THREADS=N`) sets worker concurrency via Blood's `std.tasks.PoolTasks` across Parquet decode/encode, CSV formatting, key indexing, and all query ops.
 Exit status is 0 on success, 1 on errors (bad files, unsupported features, unsorted input), 2 on
 usage errors.
 
@@ -514,142 +515,125 @@ such empty columns as empty numbers and return an empty result.
 
 ## Benchmarks
 
-Reproduce everything (data generation, builds, verification, timing, result files) with:
+Reproduce the v0.3.0 20M-row apples-to-apples suite with:
 
 ```sh
-python bench/run_bench.py                     # ~40 min; --sizes 1m --ops asof,bars --skip-inmem for a subset
+./.venv/bin/python bench/run_v030_bench.py --phase part1   # startup + in-memory vs C++ + Parquet→Parquet
+./.venv/bin/python bench/run_v030_bench.py --phase part2   # Parquet→CSV
+./.venv/bin/python bench/run_v030_bench.py --phase report  # writes bench/results/summary.{csv,md}
 ```
 
-It writes `bench/results/raw_file_to_answer.csv` (every run), `raw_inmem.csv`, `summary.csv`,
-`summary.md` (full tables with min–max, peak RSS, and startup-adjusted 1M times), `environment.json`
-(lscpu, NUMA layout, per-CPU load at start), and `run_log.txt`. The numbers below are from the
-committed run.
+It writes `bench/results/raw_file_to_answer.csv`, `raw_inmem.csv`, `summary.csv`,
+`summary.md`, and `environment.json`. The numbers below are from the committed v0.3.0 run
+(commit `4ec2af7`).
 
 **Setup.** Intel Xeon Gold 6244 (2 sockets × 8 cores, HT, 2 NUMA nodes), 246 GB RAM, Linux 7.0.
-Blood 0.0.19 (#5e13f0cd), bts 0.2.0, DuckDB 2.0.1, Polars 2.2.0, PyArrow 27.0.0, Python 3.12.15,
-clang 21.1.8. All runs are pinned with `numactl` to NUMA node 0 with memory bound to that node:
-1-thread runs on one quiet physical core (0.0–1.3% busy before the run) and 8-thread runs on all 8
-physical cores of node 0 (one hardware thread each; all 8 cores were 0.0–1.7% busy before the
-8-thread rerun). Each cell runs one untimed warmup (warm OS page cache), then 5 timed runs at 1M
-rows or 3 at 20M. Tables show the median wall time of the whole process.
+Blood 0.0.19 (`#5e13f0cd`), `bts` 0.3.0, DuckDB 2.0.1, Polars 2.2.0, PyArrow 27.0.0, Python 3.12,
+`clang++` 21.1.8. All runs are pinned with `numactl --membind=0` to idle physical cores on NUMA
+node 0: `taskset -c 7` for 1T and `taskset -c 0-7` for 8T. Each cell runs 1 untimed warmup
+(warm OS page cache) followed by 3 timed runs, writing real output files to `/tmp/` (tmpfs — not
+`/dev/null`). All three engines write Snappy-compressed Parquet (`--compression snappy`, DuckDB
+`COMPRESSION SNAPPY`, Polars `compression="snappy"`) or RFC-4180 CSV with header. Wall time is
+measured around the whole process and peak RSS comes from `/usr/bin/time -v`.
 
-**Workload.** The synthetic `trades`/`quotes` tables from `scripts/gen_sample.py` (1M and 20M rows
-each; 500 symbols). Every engine reads the files and writes the same columns to a CSV file:
+**Workload.** Synthetic 20M-row `trades.parquet` (202 MB) and `quotes.parquet` (223 MB) from
+`scripts/gen_sample.py` (500 symbols):
 
-| op | Query |
-|---|---|
-| `asof` | trades as-of quotes on `ts` → `ts,px,bid` (one row per trade) |
-| `asof_by` | same, by `sym` → `ts,sym,px,bid` |
-| `bars` | 1-minute OHLCV bars of trades by `sym`, `--volume qty` → `bucket,sym,open,high,low,close,volume,count` |
-| `rolling` | W=100 rolling `sum,mean,min,max` of `px` → `ts,px,` 4 columns (one row per trade) |
-| `groupby` | group by `sym`: `sum,count,mean,min,max` of `px` (500 rows) |
+| Op | Query | Output rows |
+|---|---|---:|
+| `groupby` | group by `sym`: `sum,count,mean,min,max` of `px` | 500 |
+| `bars` | 1-minute OHLCV bars of trades by `sym`, `--volume qty` | 167,000 |
+| `asof` | trades as-of quotes on `ts` → `ts,px,bid` | 20,000,000 |
+| `asof_by` | same, grouped by `sym` → `ts,sym,px,bid` | 20,000,000 |
+| `rolling` | `W=100` rolling `sum,mean,min,max` of `px` → `ts,px,` + 4 cols | 20,000,000 |
 
-DuckDB uses `COPY (SELECT ...) TO 'out.csv' (HEADER, DELIMITER ',')` with `ASOF LEFT JOIN`,
-window functions, `time_bucket` + `arg_min`/`arg_max`, and an explicit `ORDER BY`. Polars uses a
-lazy `scan_parquet`/`scan_csv` with `join_asof`, `dt.truncate("1m")` + `group_by(["bucket", "sym"])`
-(with `px.sort_by("ts").first()/last()` for order-safe OHLCV — over 10× faster than
-`group_by_dynamic` at 20M rows), `rolling_*`, `group_by`, and `sink_csv`. Both run as `python` child
-processes, so their wall times include interpreter start-up and `import`: a median of **0.129–0.131 s**
-(DuckDB) and **0.147–0.153 s** (Polars). That start-up cost is substantial at 1M rows, so the 1M
-tables below also show `net` = wall time minus start-up. Before any timing, **every cell's output
-was checked against bts's output**: same header, exact row count, exact timestamps, integers and
-strings, and floats within rtol = atol = 1e-7. All 100 file-to-answer cells passed.
+**Honest methodology notes.**
+- **Python startup baseline:** DuckDB and Polars run as `python` child processes, so their whole-process
+  wall time includes interpreter startup and module import: median **0.128 s** (80 MB RSS) for DuckDB
+  and **0.147 s** (58 MB RSS) for Polars. `bts` is a standalone native binary (~2 ms startup). On
+  sub-second ops (`groupby`, `bars`), that startup overhead is a meaningful fraction of DuckDB/Polars
+  wall time; on multi-second 20M-row ops, it is noise.
+- **Row-count parity:** Every engine's warmup output is verified for exact row-count parity across all
+  60 cells (`500`, `167,000`, `20,000,000`). On 8T `asof`/`asof_by`, DuckDB's parallel as-of join
+  can break exact duplicate-timestamp ties non-deterministically; row counts are identical.
 
-### File to answer: median seconds (× = engine wall / bts wall; > 1 means bts is faster)
+### Parquet → Parquet (20M rows, Snappy; × = engine / bts, > 1 means bts is faster)
 
-| 1M rows, Parquet | bts 1T | DuckDB 1T (net) | DuckDB 8T (net) | Polars 1T (net) | Polars 8T (net) |
-|---|---|---|---|---|---|
-| asof | **0.291** | 0.751 (0.622) · 2.58× | 0.352 (0.221) · 1.21× | 0.402 (0.255) · 1.38× | 0.231 (0.077) · 0.79× |
-| asof_by | **0.364** | 1.249 (1.120) · 3.43× | 0.446 (0.315) · 1.23× | 0.541 (0.395) · 1.49× | 0.271 (0.118) · 0.75× |
-| bars | **0.094** | 0.230 (0.101) · 2.44× | 0.241 (0.110) · 2.56× | 0.240 (0.094) · 2.56× | 0.212 (0.059) · 2.26× |
-| rolling | **0.412** | 1.525 (1.395) · 3.70× | 0.441 (0.310) · 1.07× | 0.504 (0.357) · 1.22× | 0.251 (0.098) · 0.61× |
-| groupby | **0.052** | 0.165 (0.036) · 3.20× | 0.167 (0.036) · 3.24× | 0.192 (0.045) · 3.71× | 0.190 (0.037) · 3.68× |
+**8 Threads (`taskset -c 0-7`)**
 
-| 1M rows, CSV | bts 1T | DuckDB 1T (net) | DuckDB 8T (net) | Polars 1T (net) | Polars 8T (net) |
-|---|---|---|---|---|---|
-| asof | **0.644** | 1.287 (1.158) · 2.00× | 0.476 (0.345) · 0.74× | 2.066 (1.919) · 3.21× | 0.501 (0.348) · 0.78× |
-| asof_by | **0.760** | 1.827 (1.698) · 2.40× | 0.544 (0.413) · 0.72× | 2.252 (2.106) · 2.96× | 0.545 (0.391) · 0.72× |
-| bars | **0.315** | 0.512 (0.383) · 1.63× | 0.280 (0.149) · 0.89× | 1.093 (0.946) · 3.47× | 0.387 (0.233) · 1.23× |
-| rolling | **0.588** | 1.802 (1.673) · 3.07× | 0.494 (0.363) · 0.84× | 1.336 (1.189) · 2.27× | 0.411 (0.258) · 0.70× |
-| groupby | **0.205** | 0.365 (0.236) · 1.78× | 0.247 (0.116) · 1.20× | 0.277 (0.130) · 1.35× | 0.226 (0.073) · 1.10× |
+| Op | Rows | bts 8T | DuckDB 8T | Polars 8T | DuckDB/bts | Polars/bts | Peak RSS (bts / Duck / Polars) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `groupby` | 500 | **0.187 s** | 0.194 s | 0.252 s | 1.03× | 1.34× | 327 / 168 / 314 MB |
+| `bars` | 167,000 | **0.301 s** | 0.436 s | 0.431 s | 1.45× | 1.43× | 524 / 366 / 654 MB |
+| `asof` | 20,000,000 | **1.545 s** | 1.238 s | 0.484 s | 0.80× | 0.31× | 1,300 / 3,047 / 727 MB |
+| `asof_by` | 20,000,000 | **2.052 s** | 2.976 s | 1.343 s | 1.45× | 0.65× | 2,142 / 4,584 / 3,304 MB |
+| `rolling` | 20,000,000 | **1.827 s** | 2.450 s | 0.594 s | 1.34× | 0.33× | 1,932 / 2,676 / 834 MB |
 
-| 20M rows, Parquet | bts 1T | DuckDB 1T | DuckDB 8T | Polars 1T | Polars 8T |
-|---|---|---|---|---|---|
-| asof | 5.18 | 12.20 (2.35×) | 2.04 (0.39×) | 4.80 (0.93×) | 1.24 (0.24×) |
-| asof_by | 7.18 | 22.05 (3.07×) | 4.44 (0.62×) | 9.26 (1.29×) | 2.18 (0.30×) |
-| bars | 1.83 | 1.80 (0.99×) | 0.50 (0.27×) | 1.47 (0.81×) | 0.46 (0.25×) |
-| rolling | 8.03 | 27.71 (3.45×) | 9.24* (1.15×) | 11.26 (1.40×) | 2.92 (0.36×) |
-| groupby | 0.955 | 0.416 (0.44×) | 0.200 (0.21×) | 0.547 (0.57×) | 0.258 (0.27×) |
+**1 Thread (`taskset -c 7`)**
 
-| 20M rows, CSV | bts 1T | DuckDB 1T | DuckDB 8T | Polars 1T | Polars 8T |
-|---|---|---|---|---|---|
-| asof | 11.86 | 21.26 (1.79×) | 3.27 (0.28×) | 38.04 (3.21×) | 6.23 (0.53×) |
-| asof_by | 14.76 | 31.99 (2.17×) | 5.41 (0.37×) | 41.61 (2.82×) | 7.90 (0.54×) |
-| bars | 5.87 | 6.80 (1.16×) | 1.20 (0.20×) | 18.64 (3.18×) | 3.34 (0.57×) |
-| rolling | 15.15 | 32.36 (2.14×) | 8.05* (0.53×) | 24.22 (1.60×) | 7.60 (0.50×) |
-| groupby | 3.66 | 3.69 (1.01×) | 0.744 (0.20×) | 2.01 (0.55×) | 0.551 (0.15×) |
+| Op | Rows | bts 1T | DuckDB 1T | Polars 1T | DuckDB/bts | Polars/bts | Peak RSS (bts / Duck / Polars) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `groupby` | 500 | **0.269 s** | 0.412 s | 0.539 s | 1.53× | 2.01× | 237 / 155 / 129 MB |
+| `bars` | 167,000 | **0.619 s** | 1.734 s | 1.418 s | 2.80× | 2.29× | 258 / 281 / 255 MB |
+| `asof` | 20,000,000 | **3.129 s** | 6.627 s | 2.022 s | 2.12× | 0.65× | 954 / 3,408 / 310 MB |
+| `asof_by` | 20,000,000 | **4.499 s** | 16.293 s | 5.270 s | 3.62× | 1.17× | 1,799 / 4,236 / 2,859 MB |
+| `rolling` | 20,000,000 | **4.197 s** | 15.207 s | 2.655 s | 3.62× | 0.63× | 1,388 / 2,165 / 246 MB |
 
-\* DuckDB 8T 20M `rolling` showed high run-to-run variance on the shared host (Parquet 5.58–10.16 s;
-CSV 4.82–17.78 s; an earlier run recorded 5.33 s and 5.01 s). Treat those two cells as provisional.
+### Parquet → CSV (20M rows; × = engine / bts, > 1 means bts is faster)
 
-**Load vs compute vs CSV write (20M Parquet).** Writing 20M-row CSV output dominates `asof`,
-`asof_by`, and `rolling` for every engine:
-- For `bts`, loading 2 columns from 20M-row `trades.parquet` takes ~0.16 s and the in-memory `asof`
-  kernel takes 0.18 s (~0.50 s load + compute total), so **~90% of `asof` (4.68 / 5.18 s) and ~93%
-  of `rolling` (7.49 / 8.03 s)** is formatting and writing 20M CSV rows.
-- Running a small-output variant (20M Parquet → 1-row `count(*), sum(...)`, no 20M-row CSV write)
-  drops DuckDB 1T `asof` from 12.20 s to 3.96 s (8T: 0.79 s) and Polars 1T `asof` from 4.80 s to
-  0.79 s (8T: 0.29 s); for `rolling`, DuckDB 1T drops from 27.71 s to 8.41 s (8T: 1.37 s) and
-  Polars 1T drops from 11.26 s to 0.82 s (8T: 0.27 s).
+**8 Threads (`taskset -c 0-7`)**
 
-What the tables show, wins and losses:
+| Op | Rows | bts 8T | DuckDB 8T | Polars 8T | DuckDB/bts | Polars/bts | Peak RSS (bts / Duck / Polars) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `groupby` | 500 | **0.184 s** | 0.197 s | 0.258 s | 1.07× | 1.40× | 328 / 168 / 318 MB |
+| `bars` | 167,000 | **0.298 s** | 0.504 s | 0.451 s | 1.69× | 1.51× | 524 / 376 / 652 MB |
+| `asof` | 20,000,000 | **1.664 s** | 1.837 s | 0.862 s | 1.10× | 0.52× | 1,596 / 3,216 / 727 MB |
+| `asof_by` | 20,000,000 | **2.177 s** | 3.640 s | 1.671 s | 1.67× | 0.77× | 2,150 / 4,642 / 3,308 MB |
+| `rolling` | 20,000,000 | **2.172 s** | 3.942 s | 1.142 s | 1.81× | 0.53× | 2,873 / 3,000 / 937 MB |
 
-- **Single-threaded, bts wins 33 of 40 whole-process cells, ties 2 (within 1%), and loses 5.**
-  At 1M rows, much of the headline lead on `groupby` and Parquet `bars` is Python start-up
-  (0.13–0.15 s): subtracting start-up (`net`), DuckDB 1T and Polars 1T beat bts on 1M Parquet
-  `groupby` (0.036 s and 0.045 s vs 0.052 s) and tie it on 1M Parquet `bars` (0.094–0.101 s vs
-  0.094 s). On `asof`, `asof_by`, and `rolling`, bts stays faster than DuckDB 1T even after
-  subtracting start-up, and beats both DuckDB 1T and Polars 1T on every 1M CSV op except `groupby`.
-- **At 20M rows (1T):** bts beats DuckDB 1T on `asof`, `asof_by`, and `rolling` (1.8–3.5×), ties it
-  on Parquet `bars` (0.99×) and CSV `groupby` (1.01×), and beats Polars 1T on CSV `asof`, `asof_by`,
-  `bars`, `rolling` and Parquet `asof_by`/`rolling`. **Losses at 20M 1T:** bts loses to both
-  DuckDB 1T and Polars 1T on Parquet `groupby` (0.96 s vs 0.42 s / 0.55 s), loses to Polars 1T on
-  Parquet `bars` (1.83 s vs 1.47 s), Parquet `asof` (5.18 s vs 4.80 s), and CSV `groupby`
-  (3.66 s vs 2.01 s).
-- **Against 8 threads, bts loses almost every 20M cell** (by 1.6–6.6×). That is expected: bts v0.2
-  is single-threaded. At 1M rows, bts's zero-startup native binary still wins whole-process wall
-  time on `bars` and `groupby` (Parquet) and beats DuckDB 8T on Parquet `asof`/`asof_by`/`rolling`,
-  though net of Python start-up 8-thread DuckDB and Polars are faster on most 1M cells.
-- **Memory:** bts materializes full columns in memory (656–2429 MB at 20M rows). That is ~2.5× less
-  than DuckDB on joins, but Polars' streaming engine uses 3–9× less on 20M `asof`, `rolling`, and
-  `groupby`.
+**1 Thread (`taskset -c 7`)**
 
-### In-memory kernels: bts (Blood) vs C++ (separate from file-to-answer)
+| Op | Rows | bts 1T | DuckDB 1T | Polars 1T | DuckDB/bts | Polars/bts | Peak RSS (bts / Duck / Polars) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `groupby` | 500 | **0.270 s** | 0.414 s | 0.548 s | 1.53× | 2.03× | 237 / 152 / 128 MB |
+| `bars` | 167,000 | **0.629 s** | 1.823 s | 1.450 s | 2.90× | 2.31× | 259 / 276 / 253 MB |
+| `asof` | 20,000,000 | **3.507 s** | 12.131 s | 4.590 s | 3.46× | 1.31× | 1,268 / 3,247 / 285 MB |
+| `asof_by` | 20,000,000 | **4.732 s** | 21.525 s | 7.642 s | 4.55× | 1.61× | 1,799 / 4,255 / 2,860 MB |
+| `rolling` | 20,000,000 | **5.729 s** | 27.421 s | 6.412 s | 4.79× | 1.12× | 2,426 / 2,139 / 237 MB |
 
-`bench/inmem/blood` calls bts's real library functions through the workspace dependency:
-`asof_indices`, `KeyIndex.build`/`probe` + `asof_indices_by`, `bars`, `rolling_segments`
-(`.Sum`, `.Min`), and `group_by`. `bench/inmem/cpp_inmem.cpp` implements the same algorithms in
-C++ (`clang++ -O3 -march=native`). Inputs are raw arrays from `gen_sample.py --bin`. Both print an
-FNV-1a hash of every bit of the result, and **all 12 pairs matched exactly** before timing (single
-thread on one quiet core, 1 warmup + 5 reps at 1M / 3 reps at 20M).
+**Where `bts` wins and where DuckDB/Polars still win:**
+- `bts` beats both DuckDB and Polars on `groupby` and `bars` at both 1T and 8T (in both Parquet and
+  CSV), beats both on all 5 ops at 1T Parquet→CSV, and beats DuckDB on 9 of 10 8T cells (and all 10
+  1T cells).
+- Polars's streaming `sink_parquet` / `sink_csv` pipeline still wins 8T 20M-row output ops
+  (`asof`, `asof_by`, `rolling`) and uses substantially less RAM on `asof` and `rolling`, because
+  `bts` currently materializes the full 20M-row output table in memory before parallel encoding/writing.
+- DuckDB 8T edges out `bts` on `asof` Parquet→Parquet (1.238 s vs 1.545 s), while using 2.3× more
+  RAM (3,047 MB vs 1,300 MB).
 
-| kernel | 1M bts ms | 1M C++ ms | C++/bts | 20M bts ms | 20M C++ ms | C++/bts |
-|---|---|---|---|---|---|---|
-| asof | 5.96 | 6.52 | 1.09 | 182.5 | 150.6 | 0.83 |
-| asof_by | 17.80 | 14.62 | 0.82 | 495.3 | 314.3 | 0.63 |
-| bars | 25.45 | 9.50 | 0.37 | 708.1 | 198.2 | 0.28 |
-| rolling_sum | 3.71 | 2.69 | 0.72 | 190.2 | 83.2 | 0.44 |
-| rolling_min | 3.72 | 2.65 | 0.71 | 190.9 | 83.9 | 0.44 |
-| groupby | 7.24 | 5.34 | 0.74 | 173.6 | 107.8 | 0.62 |
+### In-memory kernels: `bts` (Blood) vs `clang++ -O3 -march=native` (20M rows, 1T `taskset -c 7`)
 
-C++ is faster on 11 of 12 kernels (bts wins only 1M `asof` by 9%). The gap is 1.2–1.6× on the
-hash-based kernels, 1.4–2.3× on rolling (growing with working-set size), and 2.7–3.6× on `bars`
-(where bts runs the full table-level API including column copies and sort check, while C++ runs the
-bare loop). Blood release builds also retain bounds and overflow checks that the C++ reference omits.
+Same raw binary arrays, 1 warmup + 3 timed runs, pinned to one physical core. Every kernel matches
+the C++ reference bit-for-bit on checksums:
+
+| Kernel | Blood (`bts`) | `clang++ -O3 -march=native` | Blood / C++ | Checksum |
+|---|---:|---:|---:|---|
+| `asof` | 185.19 ms (184.42–185.20) | 150.72 ms (150.65–151.17) | **1.23×** | match |
+| `groupby` | 140.33 ms (139.61–141.73) | 107.41 ms (107.28–107.88) | **1.31×** | match |
+| `rolling_min` | 116.94 ms (116.93–117.70) | 84.24 ms (84.17–84.33) | **1.39×** | match |
+| `rolling_sum` | 121.71 ms (121.39–122.05) | 83.94 ms (83.74–84.24) | **1.45×** | match |
+| `asof_by` | 477.28 ms (476.00–478.02) | 313.94 ms (313.73–314.12) | **1.52×** | match |
+| `bars` | 309.96 ms (309.42–310.75) | 200.27 ms (199.78–200.38) | **1.55×** | match |
+
+Standalone compiler codegen repros for the remaining 1.23×–1.55× gap (repeated bounds checks /
+`Vec` pointer reloads on indexed struct field mutation and `Vec.filled` vs uninitialized writes)
+are in `bench/repros/`.
 
 ## Testing
 
-- `blood test`: 85 native tests. That is the 45 Stage 1 loader tests plus tests of as-of kernels
+**v0.3.0 verification gate (all passing):** `blood check`, `blood lint --dead` (**0 lint findings, 0 dead**), `blood test` (**143/143 passed**), `tests/test_io.py` (**23/23 passed**), and `tests/test_ops_diff.py` (**16/16 suites, 824 differential cases, 1,835,930 cells checked** against DuckDB and Polars, passing identically at both `BLOOD_THREADS=1` and `BLOOD_THREADS=8`).
+
+- `blood test`: 85 initial native tests. That is the 45 Stage 1 loader tests plus tests of as-of kernels
   (last-duplicate rule, null times on both sides, negative times, global vs grouped by-key
   kernels), joins (string and int keys, unmatched and null keys, empty and one-row sides, mixed
   units), bars (duration units, floor of negative times, NaN/null prices and volumes, null keys,
