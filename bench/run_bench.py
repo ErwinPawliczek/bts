@@ -116,10 +116,10 @@ def run_polars(op, fmt, d, out):
         lf = t.select("ts", "sym", "px").join_asof(
             scan("quotes").select("ts", "sym", "bid"), on="ts", by="sym", strategy="backward")
     elif op == "bars":
-        lf = (t.group_by_dynamic("ts", every="1m", group_by="sym", closed="left", label="left")
-              .agg(open=px.first(), high=px.max(), low=px.min(), close=px.last(),
-                   volume=pl.col("qty").sum(), count=pl.len())
-              .rename({"ts": "bucket"})
+        lf = (t.with_columns(pl.col("ts").dt.truncate("1m").alias("bucket"))
+              .group_by(["bucket", "sym"])
+              .agg(open=px.sort_by("ts").first(), high=px.max(), low=px.min(),
+                   close=px.sort_by("ts").last(), volume=pl.col("qty").sum(), count=pl.len())
               .sort("bucket", "sym")
               .select("bucket", "sym", "open", "high", "low", "close", "volume", "count"))
     elif op == "rolling":
@@ -603,7 +603,8 @@ def write_markdown(path, env, pins, load_before, load_after, summary, startup, s
     if startup:
         L.append("Child-process start-up baseline (Python + `import`, no query), median seconds: " +
                  ", ".join(f"{e} {t}T {m:.3f}" for (e, t), m in startup.items()) +
-                 ". It is included in every DuckDB/Polars time below; bts is a native binary.\n")
+                 ". It is included in every DuckDB/Polars wall time below; bts is a native binary. "
+                 "For 1M-row cells, `net` shows wall time minus that start-up baseline.\n")
     fta = [r for r in summary if r["section"] == "file_to_answer"]
     for size in [s for s in SIZES if any(r["size"] == s for r in fta)]:
         for fmt in FORMATS:
@@ -628,7 +629,11 @@ def write_markdown(path, env, pins, load_before, load_after, summary, startup, s
                         cells.append(f"**{r['verified'][:60]}**")
                     else:
                         rel = "" if e == "bts" else f" · {r['vs_bts']}×"
-                        cells.append(f"{fmt_s(r['median_s'])} ({fmt_s(r['min_s'])}–{fmt_s(r['max_s'])}) · "
+                        net = ""
+                        if size == "1m" and e != "bts" and (e, t) in startup:
+                            net_s = max(0.0, r["median_s"] - startup[(e, t)])
+                            net = f" (net {fmt_s(net_s)})"
+                        cells.append(f"{fmt_s(r['median_s'])}{net} ({fmt_s(r['min_s'])}–{fmt_s(r['max_s'])}) · "
                                      f"{r['peak_rss_mb']:.0f} MB{rel}")
                 if any(c != "—" for c in cells):
                     L.append(f"| {op} | " + " | ".join(cells) + " |")
@@ -662,6 +667,7 @@ def main():
     ap.add_argument("--skip-inmem", action="store_true")
     ap.add_argument("--skip-file", action="store_true")
     ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--merge", action="store_true", help="Merge newly run cells into existing raw_file_to_answer.csv / raw_inmem.csv")
     ap.add_argument("--engine-run", nargs=6, metavar=("ENGINE", "THREADS", "OP", "FORMAT", "DIR", "OUT"),
                     help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -728,6 +734,52 @@ def main():
     log(f"load average after: {load_after}")
     env["load_average_after"] = load_after
     finished = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+    if args.merge:
+        def load_csv_typed(path, float_cols, int_cols):
+            if not path.exists():
+                return []
+            with open(path, newline="") as f:
+                rows = list(csv.DictReader(f))
+            for r in rows:
+                for c in float_cols:
+                    if r.get(c) not in ("", None):
+                        r[c] = float(r[c])
+                for c in int_cols:
+                    if r.get(c) not in ("", None):
+                        r[c] = int(r[c])
+            return rows
+        old_fta = load_csv_typed(RESULTS / "raw_file_to_answer.csv", ["wall_s", "peak_rss_mb"], ["threads", "rep"])
+        old_mem = load_csv_typed(RESULTS / "raw_inmem.csv", ["ms"], ["rep"])
+        req_engines = {(e.rstrip("0123456789"), int(e[len(e.rstrip("0123456789")):])) for e in args.engines.split(",")}
+        if ("bts", 1) not in req_engines:
+            fta_rows = [r for r in fta_rows if not (r["engine"] == "bts" and r["threads"] == 1)]
+        new_fta_keys = {(r["size"], r["op"], r["format"], r["engine"], r["threads"]) for r in fta_rows}
+        merged_fta = [r for r in old_fta if (r["size"], r["op"], r["format"], r["engine"], r["threads"]) not in new_fta_keys] + fta_rows
+        size_ord = {s: i for i, s in enumerate(SIZES)}
+        op_ord = {o: i for i, o in enumerate(["startup"] + OPS)}
+        fmt_ord = {f: i for i, f in enumerate([""] + FORMATS)}
+        eng_ord = {e: i for i, e in enumerate(ENGINES)}
+        merged_fta.sort(key=lambda r: (
+            0 if r["op"] == "startup" else 1,
+            size_ord.get(r["size"], 99),
+            op_ord.get(r["op"], 99),
+            fmt_ord.get(r["format"], 99),
+            eng_ord.get((r["engine"], r["threads"]), 99),
+            0 if r["kind"] == "warmup" else 1,
+            r["rep"],
+        ))
+        fta_rows = merged_fta
+        startup = {}
+        for e, t in ENGINES:
+            ms = [r["wall_s"] for r in fta_rows if r["op"] == "startup" and r["engine"] == e
+                  and r["threads"] == t and r["kind"] == "timed"]
+            if ms:
+                startup[(e, t)] = statistics.median(ms)
+        if args.skip_inmem:
+            mem_rows = old_mem
+        else:
+            new_mem_keys = {(r["size"], r["kernel"], r["impl"]) for r in mem_rows}
+            mem_rows = [r for r in old_mem if (r["size"], r["kernel"], r["impl"]) not in new_mem_keys] + mem_rows
     fta_main = [r for r in fta_rows if r["op"] != "startup"]
     write_csv(RESULTS / "raw_file_to_answer.csv", fta_rows)
     write_csv(RESULTS / "raw_inmem.csv", mem_rows)
