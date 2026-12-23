@@ -1,5 +1,5 @@
-/// `bts` command-line entry point: `info`, `head`, `asof`, `bars`, `rolling`, `groupby` over CSV
-/// and Parquet. Query commands load only the columns they need.
+/// `bts` command-line entry point: `info`, `head`, `asof`, `bars`, `bucket`, `rolling`, `groupby`
+/// over CSV and Parquet. Query commands load only the columns they need.
 namespace bts
 
 pub const VERSION: str = "0.3.0"
@@ -14,8 +14,9 @@ commands:
   head FILE        first rows
   asof LEFT RIGHT  backward as-of join (last right row with right.ts <= left.ts)
   bars FILE        time buckets with OHLCV bars
+  bucket FILE      time buckets with any aggregates (sum/count/mean/min/max/first/last)
   rolling FILE     rolling sum/mean/min/max over the last W rows
-  groupby FILE     hash group-by with sum/count/mean/min/max
+  groupby FILE     hash group-by with sum/count/mean/min/max/first/last
 
 Run 'bts COMMAND --help' for a command's options.
 
@@ -28,7 +29,8 @@ common options:
                    --format parquet), else CSV (tab-separated for .tsv); PATH may be '-'
                    (stdout), /dev/null or a FIFO
   --compression C  Parquet page compression: snappy (default) or none
-  --sort           sort unsorted input stably by time instead of failing (asof, bars, rolling)
+  --sort           sort unsorted input stably by time instead of failing (asof, bars, bucket,
+                   rolling)
 
 CSV options:
   --delimiter C    field delimiter: one character (, ; | ...), or 'tab' / '\t' (alias --delim)
@@ -125,6 +127,43 @@ options:
   --ts-unit U      unit of the CSV time column (ISO text or integer ticks): ns, us (default), ms, s
 """
 
+priv const BUCKET_HELP: str = """
+usage: bts bucket FILE --ts TS --every DUR --agg OP:COL[,OP:COL...] [--agg ...] [--by KEYS]
+                  [--sort] [--format table|csv|parquet] [-o OUT] [CSV options]
+
+Time buckets (resampling) with general aggregates. Each row with a non-null time goes to the
+bucket floor(ts / DUR) * DUR (rows with a null time are dropped). Per bucket (and key with
+--by), every --agg is computed over the bucket's rows. Output columns: bucket (typed like TS),
+KEYS (with --by), then COL_OP per aggregate, in --agg order. Rows are ordered by bucket, then
+key (column by column, null last), the same order as 'bts bars'; empty buckets are not emitted.
+
+Aggregates (null and NaN values are skipped by all of them):
+  sum, mean        i64 or f64 (sum keeps the type, an i64 overflow is an error; mean is f64)
+  min, max         i64, f64, timestamp, bool (false < true) or str (bytewise); keeps the type
+  first, last      any type: the first/last valid value in time order; keeps the type
+  count            any type: the number of valid values (i64)
+A bucket without valid values gets null (count: 0). An unsupported type, such as sum of a str
+column, is an error.
+
+Input must be sorted by time (within each key with --by); unsorted input is an error unless
+--sort is given, which sorts it stably by time first.
+
+options:
+  --ts TS          time column (timestamp, or i64 with an integer --every)
+  --every DUR      bucket width: 100ms, 1s, 1m, 5m, 1h, 1d (units ns us ms s m h d) or an
+                   integer in the time column's own ticks
+  --agg SPECS      comma-separated OP:COL aggregates (sum:qty,mean:px,last:px); repeatable
+  --by KEYS        key column(s): one name or a comma-separated list (sym,venue) of i64,
+                   timestamp, str or bool columns; one bucket series per distinct key
+  --sort           sort unsorted input stably by time instead of failing
+  --format FMT     table (default), csv or parquet
+  -o PATH          write to PATH: Parquet for *.parquet, else CSV (*.tsv: tabs); '-' is stdout
+  --compression C  Parquet page compression: snappy (default) or none
+  --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
+  --no-header      CSV has no header line
+  --ts-unit U      unit of the CSV time column (ISO text or integer ticks): ns, us (default), ms, s
+"""
+
 priv const ROLLING_HELP: str = """
 usage: bts rolling FILE --col X --window W --ops sum,mean,min,max [--by KEYS] [--ts TS]
                 [--sort] [--min-periods M] [--keep c1,c2] [--format table|csv|parquet] [-o OUT]
@@ -154,20 +193,24 @@ options:
 """
 
 priv const GROUPBY_HELP: str = """
-usage: bts groupby FILE --by KEYS --col X --ops sum,count,mean,min,max [--format table|csv|parquet]
-                   [-o OUT] [CSV options]
+usage: bts groupby FILE --by KEYS (--col X --ops OPS | --agg OP:COL[,...]) [--agg ...]
+                   [--format table|csv|parquet] [-o OUT] [CSV options]
 
 Hash group-by. Groups are sorted by key, column by column (i64/timestamp ascending, false <
 true, str bytewise), a null key value last. Null and NaN values are skipped: count is the
-number of remaining values (COUNT(X)), and a group with none has null sum/mean/min/max.
-Output: the KEYS columns, then X_<op> per op (sum/min/max keep X's type, mean is f64, count
-is i64).
+number of remaining values (COUNT(X)), and a group with none has null sum/mean/min/max/first/
+last. Output: the KEYS columns, then X_<op> per --ops op, then COL_OP per --agg (sum/min/max/
+first/last keep the column's type, mean is f64, count is i64).
+
+Types: sum and mean take i64 or f64; min and max also timestamp, bool (false < true) and str
+(bytewise); first, last and count take any type (first/last follow input row order).
 
 options:
   --by KEYS        key column(s): one name or a comma-separated list (sym,venue) of i64,
                    timestamp, str or bool columns
-  --col X          value column (f64 or i64)
-  --ops OPS        comma-separated: sum, count, mean, min, max
+  --col X          value column of --ops
+  --ops OPS        comma-separated: sum, count, mean, min, max, first, last
+  --agg SPECS      comma-separated OP:COL aggregates of any columns (sum:qty,last:px); repeatable
   --format FMT     table (default), csv or parquet
   -o PATH          write to PATH: Parquet for *.parquet, else CSV (*.tsv: tabs); '-' is stdout
   --compression C  Parquet page compression: snappy (default) or none
@@ -189,6 +232,7 @@ priv fn command_help(cmd: str) -> str {
     else if cmd == "head" { HEAD_HELP }
     else if cmd == "asof" { ASOF_HELP }
     else if cmd == "bars" { BARS_HELP }
+    else if cmd == "bucket" { BUCKET_HELP }
     else if cmd == "rolling" { ROLLING_HELP }
     else if cmd == "groupby" { GROUPBY_HELP }
     else { USAGE }
@@ -205,10 +249,12 @@ priv fn value_options(cmd: str) -> Vec<str> {
         ["--on", "--right-on", "--by", "--left-cols", "--right-cols", "--format", "-o", "--compression", "--ts-unit"]
     } else if cmd == "bars" {
         ["--ts", "--every", "--price", "--volume", "--by", "--format", "-o", "--compression", "--ts-unit"]
+    } else if cmd == "bucket" {
+        ["--ts", "--every", "--agg", "--by", "--format", "-o", "--compression", "--ts-unit"]
     } else if cmd == "rolling" {
         ["--col", "--window", "--ops", "--by", "--ts", "--min-periods", "--keep", "--format", "-o", "--compression", "--ts-unit"]
     } else {
-        ["--by", "--col", "--ops", "--format", "-o", "--compression"]
+        ["--by", "--col", "--ops", "--agg", "--format", "-o", "--compression"]
     }
     out.append_move(move csv)
     out
@@ -216,7 +262,7 @@ priv fn value_options(cmd: str) -> Vec<str> {
 
 /// Boolean flags, per command.
 priv fn flag_options(cmd: str) -> Vec<str> {
-    if cmd == "asof" || cmd == "bars" || cmd == "rolling" { ["--no-header", "--sort"] } else { ["--no-header"] }
+    if cmd == "asof" || cmd == "bars" || cmd == "bucket" || cmd == "rolling" { ["--no-header", "--sort"] } else { ["--no-header"] }
 }
 
 /// Number of positional operands, per command.
@@ -225,7 +271,7 @@ priv fn operand_count(cmd: str) -> u64 {
 }
 
 priv fn is_command(cmd: str) -> bool {
-    cmd == "info" || cmd == "head" || cmd == "asof" || cmd == "bars" || cmd == "rolling" || cmd == "groupby"
+    cmd == "info" || cmd == "head" || cmd == "asof" || cmd == "bars" || cmd == "bucket" || cmd == "rolling" || cmd == "groupby"
 }
 
 priv fn parse_args(args: [str]) -> Args fails { BtsError } {
@@ -234,7 +280,7 @@ priv fn parse_args(args: [str]) -> Args fails { BtsError } {
     }
     let cmd: str = args[0].clone()
     if !is_command(cmd) {
-        fail BtsError.Usage { msg: "unknown command '$cmd' (expected info, head, asof, bars, rolling or groupby; try 'bts --help')" }
+        fail BtsError.Usage { msg: "unknown command '$cmd' (expected info, head, asof, bars, bucket, rolling or groupby; try 'bts --help')" }
     }
     let vopts = value_options(cmd)
     let fopts = flag_options(cmd)
@@ -246,7 +292,7 @@ priv fn parse_args(args: [str]) -> Args fails { BtsError } {
             if i + 1 >= args.len() {
                 fail BtsError.Usage { msg: "option $s needs a value" }
             }
-            if a.names.contains(s) {
+            if a.names.contains(s) && !is_repeatable(s) {
                 fail BtsError.Usage { msg: "option $s given twice" }
             }
             a.names.push(s)
@@ -272,6 +318,31 @@ priv fn parse_args(args: [str]) -> Args fails { BtsError } {
         fail BtsError.Usage { msg: "missing $what (try 'bts $cmd --help')" }
     }
     a
+}
+
+/// Options that may be given more than once (their values accumulate in order).
+priv fn is_repeatable(name: str) -> bool {
+    name == "--agg"
+}
+
+/// Every value of the repeatable option `name`, in command-line order.
+priv fn opt_all(a: Args, name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for k in 0..a.names.len() {
+        if a.names[k] == name {
+            out.push(a.values[k].clone())
+        }
+    }
+    out
+}
+
+/// The `--agg` specs given (empty when there is no `--agg`).
+priv fn agg_opt(a: Args) -> Vec<AggSpec> fails { BtsError } {
+    let vals: Vec<str> = opt_all(a, "--agg")
+    if vals.is_empty() {
+        return []
+    }
+    parse_agg_specs(vals)?
 }
 
 /// Value of option `name`, if given.
@@ -807,19 +878,62 @@ priv fn cmd_rolling(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsErro
     emit_table(out, oo, out.num_rows())?
 }
 
+priv fn cmd_bucket(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+    let io = input_options(a)?
+    let oo = output_options(a)?
+    let ts: str = required(a, "--ts")?
+    let every: str = required(a, "--every")?
+    let _ = required(a, "--agg")?
+    let opts = BucketOptions {
+        ts: ts,
+        every: every,
+        aggs: agg_opt(a)?,
+        by: opt(a, "--by") ?? "",
+        sort: has_flag(a, "--sort"),
+    }
+    let load: Vec<str> = []
+    add_unique(mut load, opts.ts)
+    add_keys(mut load, opts.by)?
+    let values: Vec<str> = []
+    let keys: Vec<str> = key_names(opts.by)?
+    for s in opts.aggs {
+        add_unique(mut load, s.col)
+        if !keys.contains(s.col) {
+            add_unique(mut values, s.col)
+        }
+    }
+    let t = empty_as_numeric(load_file(a.operands[0], io, load, [opts.ts.clone()], .None)?, values)
+    let out = bucket(move t, opts)?
+    emit_table(out, oo, out.num_rows())?
+}
+
 priv fn cmd_groupby(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
     let io = input_options(a)?
     let oo = output_options(a)?
+    let aggs: Vec<AggSpec> = agg_opt(a)?
+    // --col and --ops go together; --agg alone is enough.
+    let col: str = if aggs.is_empty() || opt(a, "--col").is_some() || opt(a, "--ops").is_some() { required(a, "--col")? } else { "" }
+    let ops: Vec<AggOp> = if col.is_empty() { [] } else { parse_agg_ops(required(a, "--ops")?)? }
     let opts = GroupByOptions {
         by: required(a, "--by")?,
-        col: required(a, "--col")?,
-        ops: parse_agg_ops(required(a, "--ops")?)?,
+        col: col,
+        ops: ops,
+        aggs: aggs,
     }
     let load: Vec<str> = []
     add_keys(mut load, opts.by)?
     add_unique(mut load, opts.col)
+    let values: Vec<str> = []
+    add_unique(mut values, opts.col)
+    let keys: Vec<str> = key_names(opts.by)?
+    for s in opts.aggs {
+        add_unique(mut load, s.col)
+        if !keys.contains(s.col) {
+            add_unique(mut values, s.col)
+        }
+    }
     let no_ts: Vec<str> = []
-    let t = empty_as_numeric(load_file(a.operands[0], io, load, no_ts, .None)?, [opts.col.clone()])
+    let t = empty_as_numeric(load_file(a.operands[0], io, load, no_ts, .None)?, values)
     let out = group_by(t, opts)?
     emit_table(out, oo, out.num_rows())?
 }
@@ -859,6 +973,8 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             cmd_asof(a)?
         } else if a.cmd == "bars" {
             cmd_bars(a)?
+        } else if a.cmd == "bucket" {
+            cmd_bucket(a)?
         } else if a.cmd == "rolling" {
             cmd_rolling(a)?
         } else {

@@ -864,6 +864,160 @@ def test_groupby(files, seeds):
                             approx=("x_sum", "x_mean"), scale=1e6)
 
 
+# ------------------------------------------------------------------------------------------------
+# bucket (general time-bucket aggregates)
+# ------------------------------------------------------------------------------------------------
+
+ALL_AGGS = ["sum", "count", "mean", "min", "max", "first", "last"]
+AGGS_BY_KIND = {"f64": ALL_AGGS, "i64": ALL_AGGS, "str": ["count", "min", "max", "first", "last"],
+                "bool": ["count", "min", "max", "first", "last"], "ts": ["count", "min", "max", "first", "last"]}
+
+
+def agg_out_kind(op, kind):
+    return "i64" if op == "count" else "f64" if op == "mean" else kind
+
+
+def agg_oracles(data, group_keys, specs, *, where="", derived=""):
+    """Per group (ordered by `group_keys`, nulls last): one value per (op, col) spec, null/NaN
+    values skipped, first/last by row number. DuckDB, cross-checked against Polars. `derived` adds
+    SQL columns (and the same names must be computable in Polars by the caller via `pl_derived`)."""
+    t = arrow_of(data)
+    sel = []
+    for op, col in specs:
+        kind = data.cols[col][0]
+        valid = f"{col} IS NOT NULL" + (f" AND NOT isnan({col})" if kind == "f64" else "")
+        expr = {"sum": f"sum({col})", "count": f"count({col})", "mean": f"avg({col})", "min": f"min({col})",
+                "max": f"max({col})", "first": f"arg_min({col}, rn)", "last": f"arg_max({col}, rn)"}[op]
+        sel.append(f"{expr} FILTER (WHERE {valid})")
+    gk = ", ".join(group_keys)
+    order = ", ".join(f"{k} NULLS LAST" for k in group_keys)
+    duck = sql(f"SELECT {gk}, {', '.join(sel)} FROM (SELECT *{derived} FROM t {where}) GROUP BY {gk} ORDER BY {order}", t=t)
+    return t, duck
+
+
+def bucket_polars(t, w, ks, specs, kinds):
+    df = pl.from_arrow(t).filter(pl.col("ts").is_not_null())
+    df = df.with_columns(b=pl.col("ts") - ((pl.col("ts") % w) + w) % w)
+    keys = ["b"] + ks
+    aggs = []
+    for j, (op, col) in enumerate(specs):
+        ok = pl.col(col).is_not_null()
+        if kinds[col] == "f64":
+            ok = ok & pl.col(col).is_not_nan()
+        e = pl.col(col).filter(ok)
+        aggs.append({"sum": e.sum(), "count": e.count(), "mean": e.mean(), "min": e.min(), "max": e.max(),
+                     "first": e.first(), "last": e.last()}[op].alias(f"a{j}"))
+        aggs.append(e.count().alias(f"n{j}"))
+    g = df.group_by(keys, maintain_order=True).agg(aggs).sort(keys, nulls_last=True)
+    rows = []
+    for r in g.iter_rows(named=True):
+        row = [r[k] for k in keys]
+        for j, (op, _) in enumerate(specs):
+            row.append(None if op == "sum" and r[f"n{j}"] == 0 else r[f"a{j}"])
+        rows.append(tuple(row))
+    return rows
+
+
+def bucket_case(files, rnd, fmt, by, ctx, *, sort_shuffle=False):
+    int_x = rnd.random() < 0.3
+    start = rnd.choice([BASE_US, -86_400_000_000 * 2 - 777])
+    data, by = keyed_series(rnd, fmt, by, rnd.choice(SIZES), p_null_ts=rnd.choice([0, 0.05]), p_null_key=0.05,
+                            p_null_x=0.1, p_nan=0.1, start=start, layout=rnd.choice(["interleaved", "grouped"]),
+                            int_price=int_x, int_vol=rnd.random() < 0.5, max_step=rnd.choice([20_000, 3_000_000]))
+    n = len(data)
+    ks = kl(by)
+    spool = ["a", "B", "zz", "a b"] + ([""] if fmt == "parquet" else [])
+    data.cols["s"] = ("str", [None if rnd.random() < 0.1 else rnd.choice(spool) for _ in range(n)])
+    data.cols["flag"] = ("bool", [None if rnd.random() < 0.1 else rnd.random() < 0.5 for _ in range(n)])
+    if fmt == "parquet":
+        data.cols["seen"] = ("ts", [None if rnd.random() < 0.1 else BASE_US + rnd.randrange(-10**9, 10**9) for _ in range(n)])
+    if fmt == "csv":
+        csv_safe(data)
+    kinds = {name: kind for name, (kind, _) in data.cols.items()}
+    cands = [(op, col) for col in ["x", "vol", "s", "flag", "seen", "tag"] if col in kinds for op in AGGS_BY_KIND[kinds[col]]]
+    rnd.shuffle(cands)
+    specs = cands[: rnd.randint(1, len(cands))]
+    every = rnd.choice(list(EVERY))
+    w = EVERY[every]
+    src = data
+    if sort_shuffle:
+        perm = list(range(n))
+        rnd.shuffle(perm)
+        src = data.take(perm)
+        data = src.sorted_by_ts()
+    f, _ = files.write(src, fmt, rnd)
+    args = ["bucket", f, "--ts", "ts", "--every", every]
+    # Specs split over 1-3 repeated --agg options.
+    cuts = sorted(rnd.sample(range(1, len(specs)), min(len(specs) - 1, rnd.randint(0, 2)))) if len(specs) > 1 else []
+    for a, b in zip([0] + cuts, cuts + [len(specs)]):
+        args += ["--agg", ",".join(f"{op}:{col}" for op, col in specs[a:b])]
+    args += ["--by", ",".join(ks)] if ks else []
+    if sort_shuffle and out_of_order(src, by):
+        p = bts(*args, ok=False)
+        assert p.returncode == 1 and "input is not sorted by 'ts'" in p.stderr.decode(), p.stderr.decode()
+    if sort_shuffle:
+        args.append("--sort")
+    header, body = bts_rows(*args)
+    t, duck = agg_oracles(data, ["b"] + ks, specs, where="WHERE ts IS NOT NULL",
+                          derived=f", ts - (((ts % {w}) + {w}) % {w}) AS b")
+    pol = bucket_polars(t, w, ks, specs, kinds)
+    assert len(duck) == len(pol), f"{ctx}: duckdb and polars disagree on bucket count"
+    for a, b in zip(duck, pol):
+        assert equal_vals(list(a), list(b), approx=True), f"{ctx}: duckdb {a} != polars {b}"
+    cols = list(zip(*duck)) if duck else [[] for _ in range(1 + len(ks) + len(specs))]
+    exp = [("bucket", "ts", list(cols[0]))] + [(k, kinds[k], list(cols[1 + j])) for j, k in enumerate(ks)]
+    approx = []
+    for j, (op, col) in enumerate(specs):
+        name = f"{col}_{op}"
+        exp.append((name, agg_out_kind(op, kinds[col]), list(cols[1 + len(ks) + j])))
+        if op == "mean" or (op == "sum" and kinds[col] == "f64"):
+            approx.append(name)
+    check_table(header, body, exp, f"{ctx} specs={specs}", approx=tuple(approx), scale=1e5)
+
+
+def test_bucket(files, seeds):
+    for seed in range(seeds):
+        for fmt in ["parquet", "csv"]:
+            for by in [False, True, "multi"]:
+                rnd = random.Random(f"bucket-{seed}-{fmt}-{by}")
+                bucket_case(files, rnd, fmt, by, f"bucket seed={seed} fmt={fmt} by={by}")
+        for by in [False, True, "multi"]:
+            rnd = random.Random(f"bucket-unsorted-{seed}-{by}")
+            bucket_case(files, rnd, rnd.choice(["parquet", "csv"]), by, f"bucket --sort seed={seed} by={by}", sort_shuffle=True)
+
+
+def test_groupby_agg(files, seeds):
+    """groupby --agg: every op on every column type, single and composite keys."""
+    for seed in range(seeds):
+        for fmt in ["parquet", "csv"]:
+            rnd = random.Random(f"groupby-agg-{seed}-{fmt}")
+            n = rnd.choice(SIZES + [3000])
+            data, by = keyed_series(rnd, fmt, rnd.choice([True, "multi"]), n, p_null_key=0.05, p_null_x=0.1, p_nan=0.1,
+                                    int_price=rnd.random() < 0.4)
+            ks = kl(by)
+            data.cols["s"] = ("str", [None if rnd.random() < 0.1 else rnd.choice(["a", "B", "zz"]) for _ in range(n)])
+            data.cols["flag"] = ("bool", [None if rnd.random() < 0.1 else rnd.random() < 0.5 for _ in range(n)])
+            if fmt == "csv":
+                csv_safe(data)
+            kinds = {name: kind for name, (kind, _) in data.cols.items()}
+            cands = [(op, col) for col in ["x", "vol", "s", "flag", "ts"] for op in AGGS_BY_KIND[kinds[col]]
+                     if not (col == "ts" and fmt == "csv")]
+            rnd.shuffle(cands)
+            specs = cands[: rnd.randint(1, 12)]
+            f, _ = files.write(data, fmt, rnd)
+            header, body = bts_rows("groupby", f, "--by", ",".join(ks), "--agg", ",".join(f"{op}:{col}" for op, col in specs))
+            _, duck = agg_oracles(data, ks, specs)
+            cols = list(zip(*duck)) if duck else [[] for _ in range(len(ks) + len(specs))]
+            exp = [(k, kinds[k], list(cols[j])) for j, k in enumerate(ks)]
+            approx = []
+            for j, (op, col) in enumerate(specs):
+                name = f"{col}_{op}"
+                exp.append((name, agg_out_kind(op, kinds[col]), list(cols[len(ks) + j])))
+                if op == "mean" or (op == "sum" and kinds[col] == "f64"):
+                    approx.append(name)
+            check_table(header, body, exp, f"groupby --agg seed={seed} fmt={fmt} specs={specs}", approx=tuple(approx), scale=1e6)
+
+
 def groupby_multi_case(files, rnd, fmt, ctx):
     int_x = rnd.random() < 0.4
     n = rnd.choice(SIZES + [5000])
@@ -907,8 +1061,8 @@ def test_multikey(files, seeds):
 
 def test_cli_help_usage_and_output(files, seeds):
     p = bts("--help")
-    assert b"asof LEFT RIGHT" in p.stdout and b"groupby FILE" in p.stdout
-    for cmd in ["info", "head", "asof", "bars", "rolling", "groupby"]:
+    assert b"asof LEFT RIGHT" in p.stdout and b"groupby FILE" in p.stdout and b"bucket FILE" in p.stdout
+    for cmd in ["info", "head", "asof", "bars", "bucket", "rolling", "groupby"]:
         for form in ([cmd, "--help"], [cmd, "-h"], ["help", cmd]):
             p = bts(*form)
             assert p.stdout.startswith(f"usage: bts {cmd}".encode()), (form, p.stdout[:80])
@@ -922,6 +1076,11 @@ def test_cli_help_usage_and_output(files, seeds):
         ["groupby", f, "--by", "k", "--col", "x", "--ops", "sum", "--sort"], ["bars", f, "--format", "json"],
         ["rolling", f, "--col", "x", "--window", "2", "--ops", "sum", "--sort"],
         ["groupby", f, "--by", "k", "--col", "x", "--ops", "sum", "-o", "x.csv", "--format", "table"],
+        ["bucket", f, "--ts", "ts", "--every", "1s"], ["bucket", f, "--ts", "ts", "--every", "1s", "--agg", "sum"],
+        ["bucket", f, "--ts", "ts", "--every", "1s", "--agg", "median:x"],
+        ["bucket", f, "--ts", "ts", "--every", "1s", "--agg", "sum:x", "--agg", "sum:x"],
+        ["bucket", f, "--ts", "ts", "--agg", "sum:x"], ["groupby", f, "--by", "k", "--agg", "sum:"],
+        ["groupby", f, "--by", "k", "--ops", "sum", "--agg", "sum:x"], ["groupby", f, "--by", "k,k", "--agg", "sum:x"],
     ]
     for args in usage_errors:
         p = bts(*args, ok=False)
@@ -929,7 +1088,9 @@ def test_cli_help_usage_and_output(files, seeds):
         assert p.stderr.startswith(b"bts: "), p.stderr
     for args, needle in [(["groupby", f, "--by", "nope", "--col", "x", "--ops", "sum"], b"column 'nope' not found"),
                          (["groupby", f, "--by", "x", "--col", "k", "--ops", "sum"], b"key column 'x' is f64"),
-                         (["bars", f, "--ts", "k", "--every", "1s", "--price", "x"], b"time column 'k' is str")]:
+                         (["bars", f, "--ts", "k", "--every", "1s", "--price", "x"], b"time column 'k' is str"),
+                         (["bucket", f, "--ts", "ts", "--every", "1s", "--agg", "sum:tag"], b"sum needs a numeric column"),
+                         (["groupby", f, "--by", "k", "--agg", "mean:ts"], b"mean needs a numeric column")]:
         p = bts(*args, ok=False)
         assert p.returncode == 1 and needle in p.stderr, (args, p.stderr)
     # -o writes the same CSV as stdout; table format renders with a footer.
@@ -964,6 +1125,9 @@ def test_parquet_output(files, seeds):
             ["bars", f, "--ts", "ts", "--every", rnd.choice(["1s", "1m", "250ms"]), "--price", "x", "--volume", "vol", "--by", "k"],
             ["rolling", f, "--col", "x", "--window", str(rnd.randint(1, 9)), "--ops", "sum,mean,min,max", "--by", "k"],
             ["groupby", f, "--by", "k", "--col", rnd.choice(["x", "vol"]), "--ops", "sum,count,mean,min,max"],
+            ["bucket", f, "--ts", "ts", "--every", rnd.choice(["1s", "1m"]), "--by", "k",
+             "--agg", "sum:vol,mean:x,first:x,last:tag,min:ts,max:tag,count:x"],
+            ["groupby", f, "--by", "k", "--agg", "first:ts,last:x,max:tag,sum:vol"],
         ]
         for q in queries:
             header, body = bts_rows(*q)
@@ -992,7 +1156,8 @@ def test_parquet_output(files, seeds):
 
 
 TESTS = [test_asof, test_asof_options_and_unsorted, test_asof_mixed_units, test_parquet_output, test_bars, test_bars_unsorted, test_rolling,
-         test_rolling_unsorted_and_errors, test_groupby, test_multikey, test_cli_help_usage_and_output]
+         test_rolling_unsorted_and_errors, test_groupby, test_multikey, test_bucket, test_groupby_agg,
+         test_cli_help_usage_and_output]
 
 
 def main():

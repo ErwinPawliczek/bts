@@ -1,0 +1,105 @@
+/// Tests for `--agg` parsing, the aggregation engine (every op on every type), and `bucket`.
+namespace bts
+
+priv fn agg(op: AggOp, col: str) -> AggSpec {
+    AggSpec { op: op, col: col.clone() }
+}
+
+/// Trades: time `t` (i64, one null), key `sym` (one null), `px` (f64 with NaN and null),
+/// `qty` (i64 with a null), `side` (str), `flag` (bool), `when` (timestamp ms).
+priv fn trades() -> Table fails { BtsError } {
+    Table.from_columns([
+        Column.from_i64("t", [-5, 1, 3, 4, 0, 11, 12, 19]).with_validity(NullBitmap.from_flags([true, true, true, true, false, true, true, true]))?,
+        Column.from_strings("sym", strings(["A", "B", "A", "A", "A", "B", "", "A"])).with_validity(NullBitmap.from_flags([true, true, true, true, true, true, false, true]))?,
+        f64_col_nulls("px", [1.5, 2.0, std.f64.NAN, 4.0, 9.0, 6.0, 7.0, 0.0], [true, true, true, true, true, true, true, false])?,
+        Column.from_i64("qty", [10, 20, 30, 0, 50, 60, 70, 80]).with_validity(NullBitmap.from_flags([true, true, true, false, true, true, true, true]))?,
+        Column.from_strings("side", strings(["b", "s", "", "s", "b", "b", "s", "b"])),
+        bool_col("flag", [true, false, true, true, false, true, false, false]),
+        Column.from_timestamps("when", [7, 3, 5, 1, 2, 8, 6, 4], .Ms),
+    ])?
+}
+
+test "agg specs parse op column pairs across repeated values" {
+    let s = parse_agg_specs(["sum:qty, mean:px", "last:px", "count: side "])?
+    assert s == [agg(.Sum, "qty"), agg(.Mean, "px"), agg(.Last, "px"), agg(.Count, "side")]
+    assert s[2].output_name() == "px_last"
+    assert parse_agg_specs(["first:a:b"])? == [agg(.First, "a:b")]
+    assert (try parse_agg_specs(["sum"])).is_err()
+    assert (try parse_agg_specs(["median:px"])).is_err()
+    assert (try parse_agg_specs(["sum:"])).is_err()
+    assert (try parse_agg_specs(["sum:qty", "sum:qty"])).is_err()
+    assert (try parse_agg_specs([","])).is_err()
+    assert parse_agg_ops("first,last")? == [AggOp.First, AggOp.Last]
+}
+
+test "group by aggregates every type with first last min max count" {
+    let t = trades()?
+    let out = group_by(t, GroupByOptions {
+        by: "sym",
+        aggs: [agg(.First, "px"), agg(.Last, "px"), agg(.Min, "side"), agg(.Max, "side"), agg(.Count, "side"),
+               agg(.Min, "flag"), agg(.Max, "when"), agg(.First, "t"), agg(.Last, "qty")],
+    })?
+    assert out.names() == ["sym", "px_first", "px_last", "side_min", "side_max", "side_count", "flag_min", "when_max", "t_first", "qty_last"]
+    assert out.col("when_max")?.col_type() == .Timestamp { unit: .Ms }
+    assert out.col("flag_min")?.col_type() == .Bool
+    // A: rows 0 2 3 4 7; px valid 1.5 (NaN at 2) 4.0 9.0 (null at 7); t null at row 4; qty null at 3.
+    assert csv_text(out) == "sym,px_first,px_last,side_min,side_max,side_count,flag_min,when_max,t_first,qty_last\nA,1.5,9.0,\"\",s,5,false,1970-01-01T00:00:00.007,-5,80\nB,2.0,6.0,b,s,2,false,1970-01-01T00:00:00.008,1,60\n,7.0,7.0,s,s,1,false,1970-01-01T00:00:00.006,12,70\n"
+}
+
+test "group by keeps ops and agg specs in order and rejects bad combinations" {
+    let t = trades()?
+    let out = group_by(t, GroupByOptions { by: "sym", col: "qty", ops: [.Sum, .Last], aggs: [agg(.Mean, "px")] })?
+    assert csv_text(out) == "sym,qty_sum,qty_last,px_mean\nA,170,80,4.833333333333333\nB,80,60,4.0\n,70,70,7.0\n"
+    assert (try group_by(trades()?, GroupByOptions { by: "sym", aggs: [agg(.Sum, "side")] })).is_err()
+    assert (try group_by(trades()?, GroupByOptions { by: "sym", aggs: [agg(.Mean, "when")] })).is_err()
+    assert (try group_by(trades()?, GroupByOptions { by: "sym", col: "qty", ops: [.Sum], aggs: [agg(.Sum, "qty")] })).is_err()
+    assert (try group_by(trades()?, GroupByOptions { by: "sym" })).is_err()
+}
+
+test "bucket aggregates per time bucket dropping null times" {
+    let t = trades()?
+    let out = bucket(move t, BucketOptions { ts: "t", every: "10", aggs: [agg(.Count, "px"), agg(.Sum, "qty"), agg(.First, "px"), agg(.Last, "side"), agg(.Max, "flag")] })?
+    assert out.names() == ["bucket", "px_count", "qty_sum", "px_first", "side_last", "flag_max"]
+    // Buckets: -10 {row 0}, 0 {1, 2, 3}, 10 {5, 6, 7}; row 4 has a null time.
+    assert csv_text(out) == "bucket,px_count,qty_sum,px_first,side_last,flag_max\n-10,1,10,1.5,b,true\n0,2,50,2.0,s,true\n10,2,210,6.0,b,true\n"
+}
+
+test "bucket by key orders by bucket then key with null key last" {
+    let t = trades()?
+    let out = bucket(move t, BucketOptions { ts: "t", every: "10", by: "sym", aggs: [agg(.Last, "px"), agg(.Min, "when"), agg(.Mean, "qty")] })?
+    assert csv_text(out) == "bucket,sym,px_last,when_min,qty_mean\n-10,A,1.5,1970-01-01T00:00:00.007,10.0\n0,A,4.0,1970-01-01T00:00:00.001,30.0\n0,B,2.0,1970-01-01T00:00:00.003,20.0\n10,A,,1970-01-01T00:00:00.004,80.0\n10,B,6.0,1970-01-01T00:00:00.008,60.0\n10,,7.0,1970-01-01T00:00:00.006,70.0\n"
+}
+
+test "bucket with timestamp times and two keys keeps the unit" {
+    let t = Table.from_columns([
+        Column.from_timestamps("ts", [0, 400, 1_000, 1_100, 2_500], .Ms),
+        Column.from_strings("sym", strings(["A", "A", "A", "B", "A"])),
+        bool_col("lit", [true, false, true, true, true]),
+        Column.from_f64("px", [1.0, 2.0, 3.0, 4.0, 5.0]),
+    ])?
+    let out = bucket(move t, BucketOptions { ts: "ts", every: "1s", by: "sym,lit", aggs: [agg(.Sum, "px")] })?
+    assert out.col("bucket")?.col_type() == .Timestamp { unit: .Ms }
+    assert csv_text(out) == "bucket,sym,lit,px_sum\n1970-01-01T00:00:00.000,A,false,2.0\n1970-01-01T00:00:00.000,A,true,1.0\n1970-01-01T00:00:01.000,A,true,3.0\n1970-01-01T00:00:01.000,B,true,4.0\n1970-01-01T00:00:02.000,A,true,5.0\n"
+}
+
+test "bucket rejects unsorted input sorts on request and checks overflow" {
+    let mk = Table.from_columns([Column.from_i64("t", [5, 1, 7]), Column.from_i64("q", [1, 2, std.i64.MAX])])?
+    let again = mk.clone()
+    let third = mk.clone()
+    assert is_unsorted_err(try bucket(move mk, BucketOptions { ts: "t", every: "10", aggs: [agg(.First, "q")] }), "input is not sorted by 't': row 1")
+    let out = bucket(move again, BucketOptions { ts: "t", every: "10", sort: true, aggs: [agg(.First, "q"), agg(.Count, "q")] })?
+    assert csv_text(out) == "bucket,q_first,q_count\n0,2,3\n"
+    assert (try bucket(move third, BucketOptions { ts: "t", every: "10", sort: true, aggs: [agg(.Sum, "q")] })).is_err()
+}
+
+test "bucket on empty input and bad options" {
+    let e = Table.from_columns([Column.from_timestamps("t", [], .Us), Column.from_strings("s", StringCol.new())])?
+    let out = bucket(move e, BucketOptions { ts: "t", every: "1m", aggs: [agg(.Max, "s")] })?
+    assert out.num_rows() == 0
+    assert out.names() == ["bucket", "s_max"]
+    let t = trades()?
+    assert (try bucket(t.clone(), BucketOptions { ts: "t", every: "10", aggs: [] })).is_err()
+    assert (try bucket(t.clone(), BucketOptions { ts: "t", every: "1s", aggs: [agg(.Sum, "qty")] })).is_err()
+    assert (try bucket(t.clone(), BucketOptions { ts: "side", every: "10", aggs: [agg(.Sum, "qty")] })).is_err()
+    assert (try bucket(t.clone(), BucketOptions { ts: "t", every: "10", aggs: [agg(.Sum, "nope")] })).is_err()
+}

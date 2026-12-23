@@ -113,6 +113,16 @@ timestamp[us]               f64     f64     f64    f64     i64     i64
 2024-01-02T09:30:00.900000  278.97   484.1  36.56  190.13   31822     95
 [10 rows x 7 columns]
 
+$ bts bucket data/sample/trades.parquet --ts ts --every 250ms --agg first:px,last:px,max:px,sum:qty,count:qty,last:sym
+bucket                      px_first  px_last  px_max  qty_sum  qty_count  sym_last
+timestamp[us]               f64       f64      f64     i64      i64        str
+--------------------------  --------  -------  ------  -------  ---------  --------
+2024-01-02T09:30:00.000000    337.87   401.54  489.78   125185        251  SYM425
+2024-01-02T09:30:00.250000    323.54   379.82  498.54   101718        258  SYM020
+2024-01-02T09:30:00.500000    388.05   180.45  499.23    58481        246  SYM021
+2024-01-02T09:30:00.750000     286.4   190.13  487.74    89038        245  SYM248
+[4 rows x 7 columns]
+
 $ bts rolling data/sample/trades.csv --col px --window 100 --ops mean,min,max --ts ts -o rolling.csv
 $ bts head rolling.csv -n 5 --ts ts
 ts                          px      px_rolling_mean     px_rolling_min  px_rolling_max
@@ -148,9 +158,10 @@ bts info FILE [--ts c1,c2] [CSV options]
 bts head FILE [-n N] [--cols c1,c2] [--format table|csv|parquet] [-o OUT] [--ts c1,c2] [CSV options]
 bts asof LEFT RIGHT --on TS [--right-on TS] [--by KEYS] [--left-cols ...] [--right-cols ...] [--sort]
 bts bars FILE --ts TS --every DUR --price PX [--volume VOL] [--by KEYS] [--sort]
+bts bucket FILE --ts TS --every DUR --agg OP:COL[,OP:COL...] [--agg ...] [--by KEYS] [--sort]
 bts rolling FILE --col X --window W --ops sum,mean,min,max [--by KEYS] [--ts TS] [--sort]
              [--min-periods M] [--keep c1,c2]
-bts groupby FILE --by KEYS --col X --ops sum,count,mean,min,max
+bts groupby FILE --by KEYS (--col X --ops sum,count,mean,min,max,first,last | --agg OP:COL,...)
 
 every command:  --format table|csv|parquet   -o OUT   --compression snappy|none
                 (CSV options) --delimiter C|tab (alias --delim)   --no-header
@@ -187,6 +198,8 @@ $ bts bars trades.parquet --ts ts --every 5m --price px --volume qty --by sym -o
 $ bts rolling trades.parquet --col px --window 100 --ops mean,min,max --by sym --ts ts
 $ bts groupby trades.parquet --by sym --col qty --ops sum,count,mean
 $ bts bars trades.parquet --ts ts --every 1m --price px --by sym,venue
+$ bts bucket trades.parquet --ts ts --every 5m --by sym --agg first:px,last:px,sum:qty --agg count:qty
+$ bts groupby trades.parquet --by sym,venue --agg sum:qty,mean:px,last:ts
 ```
 
 Real output of each command on the synthetic sample is shown under [Sample data](#sample-data).
@@ -219,7 +232,9 @@ as the CLI does:
 | `asof_join(left, right, AsofOptions)` | backward as-of join; kernels `asof_indices`, `asof_indices_by`, `asof_indices_grouped` |
 | `bars(t, BarsOptions)` | OHLCV bars; `parse_every`, `bucket_start` |
 | `rolling(t, RollingOptions)` | rolling windows; kernel `rolling_segments(values, segments, w, min_periods, op)` |
-| `group_by(t, GroupByOptions)` | hash group-by (`AggOp`, `parse_agg_ops`) |
+| `group_by(t, GroupByOptions)` | hash group-by: `ops` of `col` and/or `aggs: Vec<AggSpec>` (`AggOp`, `parse_agg_ops`, `parse_agg_specs`) |
+| `bucket(t, BucketOptions)` | time buckets with any aggregates (`ts`, `every`, `aggs`, `by`, `sort`) |
+| `aggregate(t, specs, gids, groups, order)` | the shared per-group aggregation engine (`sum`/`count`/`mean`/`min`/`max`/`first`/`last`) |
 | `KeyIndex.build` / `probe` / `sorted_groups` / `key_column` | one key column interned into dense group ids |
 | `MultiKeyIndex.build` / `probe` / `sorted_groups` / `key_columns` / `describe`, `key_names` | composite (multi-column) keys; every `by` option takes `"sym,venue"` |
 | `first_unsorted`, `first_unsorted_in_groups`, `sort_permutation`, `Column.take`, `Column.take_or_null`, `Table.take`, `Table.sorted_by_time` | order checks, stable radix argsort, gathers |
@@ -246,7 +261,7 @@ Limits:
 - `asof` times (and timestamp `--by` keys) of different units are upcast to the finer unit with
   checked multiplication; a value that overflows `i64` fails with the side, column, row and value.
   Timestamps never mix with plain `i64` times.
-- `i64` sums (`bars --volume`, `groupby sum`) fail on overflow instead of wrapping.
+- `i64` sums (`bars --volume`, `groupby`/`bucket` `sum`) fail on overflow instead of wrapping.
 - CSV type inference reads the whole file once before parsing (no sampling), so a single odd cell
   anywhere decides a column's type.
 
@@ -257,18 +272,20 @@ Ordering and ties (all deterministic):
   stable sort by time (equal times keep input order, null times last).
 - `asof`: on equal right times the **last** right row (in input order) wins; a right row with the
   same time as the left row matches (`right.ts <= left.ts`). Output keeps left input order.
-- `bars`: `open`/`close` are the first/last valid prices in input order within the bucket (so among
-  equal times, input order decides). Output is ordered by bucket, then key.
+- `bars`, `bucket`: `open`/`close` and `first`/`last` are the first/last valid values in input
+  order within the bucket (so among equal times, input order decides). Output is ordered by
+  bucket, then key.
 - `rolling`: windows are by row position in input order (within the key); ties in time do not
   matter.
-- `groupby`, `bars --by`: keys are ordered as integers ascending, `false < true`, or strings
+- `groupby`, `bars --by`, `bucket --by`: keys are ordered as integers ascending, `false < true`, or strings
   bytewise, the null key last. Composite keys are ordered lexicographically, column by column, a
   null value last within its column.
 
 ## Time-series operations
 
-All four take `Int64`/`Timestamp` times, `Int64`, `Timestamp`, `Utf8` or `Bool` keys, and
-`Float64` or `Int64` values. Keys are interned by one open-addressing hash table
+All of them take `Int64`/`Timestamp` times, `Int64`, `Timestamp`, `Utf8` or `Bool` keys, and
+`Float64` or `Int64` values (`bucket` and `groupby --agg` also aggregate timestamp, `bool` and `str`
+columns). Keys are interned by one open-addressing hash table
 (`src/keys.blood`) that hashes and compares string keys as slices of `StringCol.bytes`, with no
 per-row allocation. Ordered outputs sort keys as integers ascending, `false < true`, or strings
 bytewise, with the null key last.
@@ -290,7 +307,7 @@ unsorted-input errors name the key as `(AAPL, XNAS)`.
 
 ### Sorted input: detect, reject, or `--sort`
 
-`asof`, `bars`, and `rolling --ts` need non-null times to be non-decreasing: globally, or within
+`asof`, `bars`, `bucket`, and `rolling --ts` need non-null times to be non-decreasing: globally, or within
 each key when `--by` is given (keys may be interleaved or grouped). This is always verified in one
 O(N) pass. Out-of-order input fails with exit 1 and a message naming the side, column, key, and
 both rows, for example:
@@ -330,6 +347,33 @@ none; an `i64` volume stays `i64`, with overflow detection), `count` = all rows 
 with a null time are dropped. Output is ordered by bucket, then key. Single pass with per-key
 running state.
 
+### `bucket`: time buckets with any aggregates
+
+`bts bucket FILE --ts TS --every DUR --agg OP:COL,... [--agg ...] [--by KEYS] [--sort]` is the
+general form of `bars`: buckets are the same (`--every` as for `bars`, floor of the time, rows
+with a null time dropped, input sorted by time within each key or `--sort`), and every `--agg`
+`op:column` is computed per bucket (and key). `--agg` takes a comma-separated list and may be
+repeated; output columns are `bucket` (typed like the time column), the key columns, then
+`<col>_<op>` in `--agg` order. **Rows are ordered by bucket, then key** (column by column, null
+last) — the same order as `bars` — and buckets without rows are not emitted.
+
+| op | column types | result |
+|---|---|---|
+| `sum` | `i64`, `f64` | same type; an `i64` overflow is an error |
+| `mean` | `i64`, `f64` | `f64` |
+| `min`, `max` | `i64`, `f64`, timestamp, `bool` (`false < true`), `str` (bytewise) | same type |
+| `first`, `last` | every type | same type: the first/last valid value in time order |
+| `count` | every type | `i64`: the number of valid values |
+
+Null values (and NaN in `f64` columns) are skipped by every op; a bucket without a valid value
+gets null (`count` 0). Any other combination (`sum` of a `str` column, `mean` of a timestamp)
+fails with exit 1. One streaming pass assigns each row to its key's open bucket (a new group
+whenever the key's bucket changes), then the shared engine `aggregate` makes at most two passes
+per value column: a numeric pass accumulating count/sum/min/max together (`i64` sums exact, with
+overflow detection), and a row-pick pass remembering each group's first/last/min/max row for
+`first`/`last` and non-numeric `min`/`max` (gathered once at the end). `bars` keeps its own
+OHLCV kernel.
+
 ### `rolling`: rolling windows
 
 The window is the current row and the `W - 1` rows before it (within the key; rows keep input
@@ -350,8 +394,10 @@ order with `--by`). Nulls and NaNs are ignored; a window with fewer than `--min-
 
 ### `groupby`: hash group-by
 
-`sum`, `count` (non-null, non-NaN values: SQL `COUNT(col)`), `mean`, `min`, `max`. Null keys form
-their own group (listed last). A group without valid values has null `sum`/`mean`/`min`/`max` and
+`sum`, `count` (non-null, non-NaN values: SQL `COUNT(col)`), `mean`, `min`, `max`, `first`, `last`
+of `--col` via `--ops`, and/or any columns via `--agg op:col,...` (repeatable, same ops and type
+rules as `bucket`; `first`/`last` follow input row order). Null keys form their own group (listed
+last). A group without valid values has null `sum`/`mean`/`min`/`max` and
 `count` 0. `i64` sums stay exact `i64` and fail loudly on overflow; `mean` is `f64`. Integer group
 keys are ordered with the radix argsort, string keys with a stable comparison sort.
 
@@ -573,7 +619,9 @@ bare loop). Blood release builds also retain bounds and overflow checks that the
   keys with nulls, first-appearance ids, lexicographic order with nulls last, single-key parity
   with `KeyIndex`, probes of absent combinations, the hashed fold against brute force, and
   `groupby`/`bars`/`rolling`/`asof` with two key columns (including per-key order errors naming
-  `(A, 1)` and a mixed-unit timestamp key).
+  `(A, 1)` and a mixed-unit timestamp key). `src/bucket_tests.blood` covers `--agg` parsing, every
+  op on every type (null/NaN skipping, unsupported combinations, `i64` overflow), and `bucket`
+  with and without (composite) keys, null times, pre-epoch buckets, `--sort`, and empty input.
 - `tests/test_io.py` (23 tests) also covers `-o /dev/null`/FIFO/`-`, every Parquet integer/float/
   date/bool type from three writers, UINT64 overflow, stdin input for every command, delimiters and
   `.tsv`, and the Parquet writer read back exactly by pyarrow, Polars and DuckDB (including 0 rows,
@@ -589,6 +637,10 @@ bare loop). Blood release builds also retain bounds and overflow checks that the
   rolling and group-by on 2-3 key columns mixing str/i64/bool (and timestamp in Parquet) with
   nulls, interleaved and grouped layouts, unsorted input with `--sort`, checked against DuckDB
   (`GROUP BY`/`PARTITION BY`/`ASOF JOIN` on every key column) and Polars (`by=[...]`/`.over([...])`).
+  `test_bucket` and `test_groupby_agg` draw random `--agg` specs over f64/i64/str/bool (and
+  timestamp in Parquet) columns with nulls and NaNs, split over repeated `--agg` options, with no,
+  one, or composite keys and shuffled input with `--sort`, checked against DuckDB (`FILTER`,
+  `arg_min`/`arg_max` by row number for first/last) cross-checked with Polars.
 
 ## Layout
 
@@ -600,8 +652,9 @@ src/keys.blood         KeyIndex / MultiKeyIndex: hash interning of single and co
 src/reorder.blood      order checks, stable radix argsort, Column/Table gathers
 src/asof.blood         backward as-of join
 src/bars.blood         time buckets and OHLCV bars
+src/bucket.blood       time buckets with any aggregates
 src/rolling.blood      rolling windows (van Herk-Gil-Werman)
-src/groupby.blood      hash group-by
+src/groupby.blood      hash group-by and the shared aggregation engine (AggOp, AggSpec, aggregate)
 src/error.blood        BtsError
 src/column.blood       TimeUnit, ColType, NullBitmap, ValidityBuilder, StringCol, ColumnData, Column
 src/table.blood        Table

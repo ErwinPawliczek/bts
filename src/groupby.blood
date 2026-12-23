@@ -1,14 +1,25 @@
-/// Hash group-by: `sum`, `count`, `mean`, `min`, `max` of one numeric column per key.
+/// Hash group-by and the per-group aggregation engine it shares with `bucket`:
+/// `sum`, `count`, `mean`, `min`, `max`, `first`, `last` of any columns.
 ///
 /// Keys (one or more `Int64`, `Timestamp`, `Utf8`, or `Bool` columns) are interned by
 /// [[MultiKeyIndex]] — string keys are hashed and compared in place, with no per-row allocation.
-/// Null keys form their own group. Null and NaN values are skipped; `count` counts the remaining
-/// values (SQL `COUNT(col)`), and a group with none has null `sum`/`mean`/`min`/`max` and `count`
-/// 0. Output groups are sorted by key, column by column (integers ascending, strings bytewise),
-/// a null key value last.
+/// Null keys form their own group. Null and NaN values are skipped by every aggregate; `count`
+/// counts the remaining values (SQL `COUNT(col)`), and a group with none has null
+/// `sum`/`mean`/`min`/`max`/`first`/`last` and `count` 0. Output groups are sorted by key, column
+/// by column (integers ascending, `false < true`, strings bytewise), a null key value last.
+///
+/// Types: `count`, `first`, `last` take every type; `min`/`max` take `i64`, `f64`, timestamp,
+/// `bool` (`false < true`) and `str` (bytewise); `sum`/`mean` take `i64` and `f64`. `count` is
+/// `Int64`, `mean` is `Float64`, every other aggregate keeps the column's type. An `i64` sum that
+/// overflows is an error, never a wrapped value.
+///
+/// Engine: per distinct value column at most two passes over the rows — one numeric pass that
+/// accumulates count, sum, min and max together (as `f64`, and exactly as `i64` for integers),
+/// and one row-pick pass that remembers each group's first, last, min and max row (used for
+/// `first`/`last` and non-numeric `min`/`max`, then gathered with [[Column.take_or_null]]).
 namespace bts
 
-/// A group-by aggregate.
+/// A per-group aggregate.
 @derive(Copy, Eq, Show)
 pub enum AggOp {
     Sum,
@@ -16,9 +27,13 @@ pub enum AggOp {
     Mean,
     Min,
     Max,
+    /// The first valid (non-null, non-NaN) value in row order.
+    First,
+    /// The last valid (non-null, non-NaN) value in row order.
+    Last,
 }
 
-/// `sum`, `count`, `mean`, `min`, `max`.
+/// `sum`, `count`, `mean`, `min`, `max`, `first`, `last`.
 pub fn AggOp.label(op: AggOp) -> str {
     match op {
         .Sum => "sum",
@@ -26,43 +41,107 @@ pub fn AggOp.label(op: AggOp) -> str {
         .Mean => "mean",
         .Min => "min",
         .Max => "max",
+        .First => "first",
+        .Last => "last",
     }
 }
 
-/// Parse a comma-separated list of aggregates (`sum,count,mean,min,max`).
+priv const AGG_NAMES: str = "sum, count, mean, min, max, first, last"
+
+priv fn parse_agg_op(p: str) -> Option<AggOp> {
+    if p == "sum" { .Some(.Sum) }
+    else if p == "count" { .Some(.Count) }
+    else if p == "mean" { .Some(.Mean) }
+    else if p == "min" { .Some(.Min) }
+    else if p == "max" { .Some(.Max) }
+    else if p == "first" { .Some(.First) }
+    else if p == "last" { .Some(.Last) }
+    else { .None }
+}
+
+/// Parse a comma-separated list of aggregates (`sum,count,mean,min,max,first,last`).
 pub fn parse_agg_ops(s: str) -> Vec<AggOp> fails { BtsError } {
     let out: Vec<AggOp> = Vec.new()
     for part in s.split(",") {
         let p: str = part.trim()
-        let op: AggOp = if p == "sum" { .Sum }
-            else if p == "count" { .Count }
-            else if p == "mean" { .Mean }
-            else if p == "min" { .Min }
-            else if p == "max" { .Max }
-            else { fail BtsError.Usage { msg: "unknown aggregate '$p' (expected sum, count, mean, min, max)" } }
+        let op: AggOp = parse_agg_op(p) ?? {
+            fail BtsError.Usage { msg: "unknown aggregate '$p' (expected $AGG_NAMES)" }
+        }
         if out.contains(op) {
             fail BtsError.Usage { msg: "aggregate '$p' listed twice" }
         }
         out.push(op)
     }
     if out.is_empty() {
-        fail BtsError.Usage { msg: "--ops needs at least one of sum, count, mean, min, max" }
+        fail BtsError.Usage { msg: "--ops needs at least one of $AGG_NAMES" }
     }
     out
 }
 
-/// What [[group_by]] computes.
+/// One aggregate of one column (`--agg op:col`); its output column is `<col>_<op>`.
+@derive(Eq, Show)
+pub struct AggSpec {
+    pub op: AggOp,
+    pub col: str,
+}
+
+/// Output column name: `<col>_<op>`.
+pub fn AggSpec.output_name(s: AggSpec) -> str {
+    "${s.col}_${s.op.label()}"
+}
+
+/// Parse `--agg` values, each a comma-separated list of `op:column` (`sum:qty,mean:px`), in
+/// order. Fails on an unknown op, a missing column, or the same `op:column` twice.
+pub fn parse_agg_specs(values: [str]) -> Vec<AggSpec> fails { BtsError } {
+    let out: Vec<AggSpec> = Vec.new()
+    for v in values {
+        for part in v.split(",") {
+            let p: str = part.trim()
+            if p.is_empty() {
+                continue
+            }
+            let k: u64 = 0
+            while k < p.len() && p.byte(k) != ':' {
+                k += 1
+            }
+            if k == p.len() {
+                fail BtsError.Usage { msg: "--agg expects op:column (like sum:qty or last:px), got '$p'" }
+            }
+            let op_text: str = p[..k].trim()
+            let col: str = p[(k + 1)..].trim()
+            let op: AggOp = parse_agg_op(op_text) ?? {
+                fail BtsError.Usage { msg: "unknown aggregate '$op_text' in --agg '$p' (expected $AGG_NAMES)" }
+            }
+            if col.is_empty() {
+                fail BtsError.Usage { msg: "--agg '$p' names no column" }
+            }
+            let spec = AggSpec { op: op, col: col }
+            if out.contains(spec) {
+                fail BtsError.Usage { msg: "--agg '$p' listed twice" }
+            }
+            out.push(spec)
+        }
+    }
+    if out.is_empty() {
+        fail BtsError.Usage { msg: "--agg needs at least one op:column (ops: $AGG_NAMES)" }
+    }
+    out
+}
+
+/// What [[group_by]] computes: `ops` of `col`, then `aggs`, in that order.
 pub struct GroupByOptions {
     /// Key column(s): one name, or several comma-separated (`"sym,venue"`), each `Int64`,
     /// `Timestamp`, `Utf8`, or `Bool`.
     pub by: str
-    /// Value column (`Float64` or `Int64`).
-    pub col: str
-    /// Aggregates, in output order.
-    pub ops: Vec<AggOp>
+    /// Value column of `ops`; empty when only `aggs` are given.
+    pub col: str = ""
+    /// Aggregates of `col`, in output order.
+    pub ops: Vec<AggOp> = []
+    /// Further aggregates of any columns, in output order.
+    pub aggs: Vec<AggSpec> = []
 }
 
-/// Per-group accumulators (one slot per group id).
+/// Per-group numeric accumulators (one slot per group id).
 priv struct Accum {
     priv cnt: Vec<i64>,
     priv fsum: Vec<f64>,
@@ -90,6 +169,10 @@ priv fn new_accum(groups: u64) -> Accum {
 priv fn accumulate_f64(mut acc: Accum, gids: [u32], v: [f64], validity: Option<NullBitmap>) {
     let has_nulls: bool = validity.is_some()
     for i in 0..v.len() {
+        let gid: u32 = gids[i]
+        if gid == NO_GROUP {
+            continue
+        }
         if has_nulls && validity is .Some(bm) && bm.is_null(i) {
             continue
         }
@@ -97,7 +180,7 @@ priv fn accumulate_f64(mut acc: Accum, gids: [u32], v: [f64], validity: Option<N
         if x.is_nan() {
             continue
         }
-        let g: u64 = gids[i].to_u64()
+        let g: u64 = gid.to_u64()
         acc.cnt[g] += 1
         acc.fsum[g] += x
         if x < acc.fmin[g] {
@@ -112,11 +195,15 @@ priv fn accumulate_f64(mut acc: Accum, gids: [u32], v: [f64], validity: Option<N
 priv fn accumulate_i64(mut acc: Accum, gids: [u32], v: [i64], validity: Option<NullBitmap>) {
     let has_nulls: bool = validity.is_some()
     for i in 0..v.len() {
+        let gid: u32 = gids[i]
+        if gid == NO_GROUP {
+            continue
+        }
         if has_nulls && validity is .Some(bm) && bm.is_null(i) {
             continue
         }
         let x: i64 = v[i]
-        let g: u64 = gids[i].to_u64()
+        let g: u64 = gid.to_u64()
         acc.cnt[g] += 1
         let a: i64 = acc.isum[g]
         let s: i64 = a.wrapping_add(x)
@@ -134,72 +221,242 @@ priv fn accumulate_i64(mut acc: Accum, gids: [u32], v: [i64], validity: Option<N
     }
 }
 
-/// Group `t` by `opts.by` and aggregate `opts.col`. Output: the key column, then one column
-/// `<col>_<op>` per op (`sum`/`min`/`max` keep the value type, `mean` is `Float64`, `count` is
-/// `Int64`), one row per distinct key in key order (null key last).
-pub fn group_by(t: Table, opts: GroupByOptions) -> Table fails { BtsError } {
-    if opts.ops.is_empty() {
+/// Per group: the first, last, smallest and largest valid row (`-1` for none), and the count of
+/// valid rows.
+priv struct Picks {
+    priv first: Vec<i64>,
+    priv last: Vec<i64>,
+    priv min: Vec<i64>,
+    priv max: Vec<i64>,
+    priv cnt: Vec<i64>,
+}
+
+/// Whether row `i` of `c` sorts before row `j` (both valid): numbers and times ascending,
+/// `false < true`, strings bytewise.
+priv fn row_less(c: Column, i: u64, j: u64) -> bool {
+    match c.data {
+        .Int64 { v } => v[i] < v[j],
+        .Float64 { v } => v[i] < v[j],
+        .Timestamp { v, .. } => v[i] < v[j],
+        .Utf8 { s } => std.slice.cmp(s.get(i), s.get(j)) == .Less,
+        .Bool { v } => !v[i] && v[j],
+    }
+}
+
+/// One pass over `c` remembering each group's first/last (and, with `minmax`, min/max) valid
+/// row. Null and NaN rows and `NO_GROUP` rows are skipped; ties keep the earliest row.
+priv fn pick_rows(c: Column, gids: [u32], groups: u64, minmax: bool) -> Picks {
+    let p = Picks {
+        first: Vec.filled(groups, -1i64),
+        last: Vec.filled(groups, -1i64),
+        min: Vec.filled(groups, -1i64),
+        max: Vec.filled(groups, -1i64),
+        cnt: Vec.filled(groups, 0i64),
+    }
+    let has_nulls: bool = c.validity.is_some()
+    let is_float: bool = c.data is .Float64 { .. }
+    for i in 0..c.len() {
+        let gid: u32 = gids[i]
+        if gid == NO_GROUP {
+            continue
+        }
+        if has_nulls && c.validity is .Some(bm) && bm.is_null(i) {
+            continue
+        }
+        if is_float && c.data is .Float64 { v } && v[i].is_nan() {
+            continue
+        }
+        let g: u64 = gid.to_u64()
+        let row: i64 = i.to_i64()
+        p.cnt[g] += 1
+        if p.first[g] < 0 {
+            p.first[g] = row
+        }
+        p.last[g] = row
+        if minmax {
+            let m: i64 = p.min[g]
+            if m < 0 || row_less(c, i, m.to_u64()) {
+                p.min[g] = row
+            }
+            let x: i64 = p.max[g]
+            if x < 0 || row_less(c, x.to_u64(), i) {
+                p.max[g] = row
+            }
+        }
+    }
+    p
+}
+
+/// Rows of `c` picked per listed group (null where the group has none), named `name`.
+priv fn gather_picked(c: Column, rows: [i64], order: [u32], name: str) -> Column {
+    let r: Vec<i64> = [rows[g.to_u64()] for g in order]
+    Column { name: name.clone(), ..c.take_or_null(r) }
+}
+
+/// `sum`/`mean`/`min`/`max`/`count` of a numeric column from its accumulators, per listed group.
+priv fn numeric_output(acc: Accum, op: AggOp, is_int: bool, order: [u32], name: str) -> Column fails { BtsError } {
+    let k: u64 = order.len()
+    let flags: Vec<bool> = [acc.cnt[g.to_u64()] > 0 for g in order]
+    let nonempty: Option<NullBitmap> = NullBitmap.from_flags(flags)
+    match op {
+        .Count => Column.from_i64(name, [acc.cnt[g.to_u64()] for g in order]),
+        .Mean => {
+            let vals: Vec<f64> = Vec.with_capacity(k)
+            for g in order {
+                let gi: u64 = g.to_u64()
+                let n: i64 = acc.cnt[gi]
+                let s: f64 = if is_int && !acc.overflow { acc.isum[gi].to_f64() } else { acc.fsum[gi] }
+                vals.push(if n > 0 { s / n.to_f64() } else { 0.0 })
+            }
+            Column.from_f64(name, move vals).with_validity(nonempty)?
+        },
+        .Sum => if is_int {
+            Column.from_i64(name, [acc.isum[g.to_u64()] for g in order]).with_validity(nonempty)?
+        } else {
+            Column.from_f64(name, [acc.fsum[g.to_u64()] for g in order]).with_validity(nonempty)?
+        },
+        .Min => if is_int {
+            Column.from_i64(name, [if acc.cnt[g.to_u64()] > 0 { acc.imin[g.to_u64()] } else { 0 } for g in order]).with_validity(nonempty)?
+        } else {
+            Column.from_f64(name, [if acc.cnt[g.to_u64()] > 0 { acc.fmin[g.to_u64()] } else { 0.0 } for g in order]).with_validity(nonempty)?
+        },
+        .Max => if is_int {
+            Column.from_i64(name, [if acc.cnt[g.to_u64()] > 0 { acc.imax[g.to_u64()] } else { 0 } for g in order]).with_validity(nonempty)?
+        } else {
+            Column.from_f64(name, [if acc.cnt[g.to_u64()] > 0 { acc.fmax[g.to_u64()] } else { 0.0 } for g in order]).with_validity(nonempty)?
+        },
+        .First | .Last => fail BtsError.Invalid { msg: "internal: ${op.label()} is not a numeric accumulator" },
+    }
+}
+
+/// Aggregate columns of `t` per group: `gids[i]` is row `i`'s group (`< groups`, or `NO_GROUP`
+/// to skip the row). Returns one column per spec, in spec order, with one row per group of
+/// `order` (see the module docs for types and null rules).
+pub fn aggregate(t: Table, specs: [AggSpec], gids: [u32], groups: u64, order: [u32]) -> Vec<Column> fails { BtsError } {
+    let slots: Vec<Option<Column>> = Vec.with_capacity(specs.len())
+    for _k in 0..specs.len() {
+        slots.push(.None)
+    }
+    let seen: Vec<str> = Vec.new()
+    for s in specs {
+        if seen.contains(s.col) {
+            continue
+        }
+        seen.push(s.col.clone())
+        let c = t.col(s.col)?
+        let is_int: bool = c.data is .Int64 { .. }
+        let numeric: bool = is_int || c.data is .Float64 { .. }
+        let need_acc: bool = false
+        let need_pick: bool = false
+        let need_minmax: bool = false
+        let sums: bool = false
+        for o in specs {
+            if o.col != s.col {
+                continue
+            }
+            match o.op {
+                .Sum | .Mean => {
+                    if !numeric {
+                        fail BtsError.Unsupported { msg: "${o.op.label()} needs a numeric column (i64 or f64); '${c.name}' is ${c.col_type().label()}" }
+                    }
+                    need_acc = true
+                    if o.op == .Sum {
+                        sums = true
+                    }
+                },
+                .Count | .Min | .Max => if numeric {
+                    need_acc = true
+                } else {
+                    need_pick = true
+                    if o.op != .Count {
+                        need_minmax = true
+                    }
+                },
+                .First | .Last => need_pick = true,
+            }
+        }
+        let acc = new_accum(if need_acc { groups } else { 0 })
+        if need_acc {
+            match c.data {
+                .Float64 { v } => accumulate_f64(mut acc, gids, v, c.validity),
+                .Int64 { v } => accumulate_i64(mut acc, gids, v, c.validity),
+                .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => {},
+            }
+            if is_int && acc.overflow && sums {
+                fail BtsError.Invalid { msg: "integer overflow in sum of '${c.name}'; cast it to f64 first" }
+            }
+        }
+        let picks: Picks = if need_pick {
+            pick_rows(c, gids, groups, need_minmax)
+        } else {
+            Picks { first: [], last: [], min: [], max: [], cnt: [] }
+        }
+        for k in 0..specs.len() {
+            let o = specs[k]
+            if o.col != s.col {
+                continue
+            }
+            let name: str = o.output_name()
+            let col: Column = match o.op {
+                .First => gather_picked(c, picks.first, order, name),
+                .Last => gather_picked(c, picks.last, order, name),
+                .Min => if numeric { numeric_output(acc, o.op, is_int, order, name)? } else { gather_picked(c, picks.min, order, name) },
+                .Max => if numeric { numeric_output(acc, o.op, is_int, order, name)? } else { gather_picked(c, picks.max, order, name) },
+                .Count => if numeric { numeric_output(acc, o.op, is_int, order, name)? } else { Column.from_i64(name, [picks.cnt[g.to_u64()] for g in order]) },
+                .Sum | .Mean => numeric_output(acc, o.op, is_int, order, name)?,
+            }
+            slots[k] = .Some(col)
+        }
+    }
+    let out: Vec<Column> = Vec.with_capacity(specs.len())
+    for slot in move slots {
+        if slot is .Some(c) {
+            out.push(move c)
+        }
+    }
+    out
+}
+
+/// The specs of `opts`: each op of `col`, then `aggs`. Fails when there are none or one output
+/// name repeats.
+priv fn groupby_specs(opts: GroupByOptions) -> Vec<AggSpec> fails { BtsError } {
+    let specs: Vec<AggSpec> = Vec.new()
+    if !opts.ops.is_empty() && opts.col.is_empty() {
+        fail BtsError.Usage { msg: "group-by ops need a value column (--col)" }
+    }
+    for op in opts.ops {
+        specs.push(AggSpec { op: op, col: opts.col.clone() })
+    }
+    for s in opts.aggs {
+        if specs.contains(s) {
+            fail BtsError.Usage { msg: "aggregate ${s.op.label()}:${s.col} listed twice" }
+        }
+        specs.push(s.clone())
+    }
+    if specs.is_empty() {
         fail BtsError.Invalid { msg: "group-by needs at least one aggregate" }
     }
+    specs
+}
+
+/// Group `t` by `opts.by` and aggregate (see [[GroupByOptions]]). Output: the key columns, then
+/// one column `<col>_<op>` per aggregate, one row per distinct key in key order (null last).
+pub fn group_by(t: Table, opts: GroupByOptions) -> Table fails { BtsError } {
+    let specs: Vec<AggSpec> = groupby_specs(opts)?
     let keys: Vec<str> = key_names(opts.by)?
     if keys.is_empty() {
         fail BtsError.Usage { msg: "group-by needs at least one key column" }
     }
-    let vc = t.col(opts.col)?
+    for s in specs {
+        let _ = t.col(s.col)?
+    }
     let gr = MultiKeyIndex.build(t, keys, true)?
-    let groups: u64 = gr.index.len()
-    let acc = new_accum(groups)
-    let is_int: bool = match vc.data {
-        .Float64 { v } => {
-            accumulate_f64(mut acc, gr.gids, v, vc.validity)
-            false
-        },
-        .Int64 { v } => {
-            accumulate_i64(mut acc, gr.gids, v, vc.validity)
-            true
-        },
-        .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "value column '${vc.name}' is ${vc.col_type().label()}; it must be numeric (f64 or i64)" },
-    }
-    if is_int && acc.overflow && opts.ops.contains(.Sum) {
-        fail BtsError.Invalid { msg: "integer overflow in sum of '${opts.col}'; cast it to f64 first" }
-    }
     let order: Vec<u32> = gr.index.sorted_groups(t)?
-    let k: u64 = order.len()
-    let nonempty: Vec<bool> = [acc.cnt[g.to_u64()] > 0 for g in order]
     let out = Table.new()
     for kc in move gr.index.key_columns(t, order)? {
         out.push_column(move kc)?
     }
-    for op in opts.ops {
-        let name: str = "${opts.col}_${op.label()}"
-        let c: Column = match op {
-            .Count => Column.from_i64(name, [acc.cnt[g.to_u64()] for g in order]),
-            .Mean => {
-                let vals: Vec<f64> = Vec.with_capacity(k)
-                for g in order {
-                    let gi: u64 = g.to_u64()
-                    let n: i64 = acc.cnt[gi]
-                    let s: f64 = if is_int && !acc.overflow { acc.isum[gi].to_f64() } else { acc.fsum[gi] }
-                    vals.push(if n > 0 { s / n.to_f64() } else { 0.0 })
-                }
-                Column.from_f64(name, move vals).with_validity(NullBitmap.from_flags(nonempty))?
-            },
-            .Sum => if is_int {
-                Column.from_i64(name, [acc.isum[g.to_u64()] for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
-            } else {
-                Column.from_f64(name, [acc.fsum[g.to_u64()] for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
-            },
-            .Min => if is_int {
-                Column.from_i64(name, [if acc.cnt[g.to_u64()] > 0 { acc.imin[g.to_u64()] } else { 0 } for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
-            } else {
-                Column.from_f64(name, [if acc.cnt[g.to_u64()] > 0 { acc.fmin[g.to_u64()] } else { 0.0 } for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
-            },
-            .Max => if is_int {
-                Column.from_i64(name, [if acc.cnt[g.to_u64()] > 0 { acc.imax[g.to_u64()] } else { 0 } for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
-            } else {
-                Column.from_f64(name, [if acc.cnt[g.to_u64()] > 0 { acc.fmax[g.to_u64()] } else { 0.0 } for g in order]).with_validity(NullBitmap.from_flags(nonempty))?
-            },
-        }
+    for c in move aggregate(t, specs, gr.gids, gr.index.len(), order)? {
         out.push_column(move c)?
     }
     out
