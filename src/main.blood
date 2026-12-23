@@ -919,12 +919,10 @@ priv fn cmd_asof(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } f
         add_unique(mut rload, right_on)
         add_keys(mut rload, by)?
     }
-    let left = load_file(a.operands[0], io, lload, [on.clone()], .None)?
-    let right = load_file(a.operands[1], io, rload, [right_on.clone()], .None)?
     let opts = AsofOptions {
-        on: on,
-        right_on: right_on,
-        by: by,
+        on: on.clone(),
+        right_on: right_on.clone(),
+        by: by.clone(),
         left_cols: left_cols,
         right_cols: right_cols,
         sort: has_flag(a, "--sort"),
@@ -932,7 +930,35 @@ priv fn cmd_asof(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } f
         tolerance: opt(a, "--tolerance") ?? "",
         threads: io.threads,
     }
-    let t = asof_join_par(move left, move right, opts)?
+    let t: Table = if !by.is_empty() {
+        let lbuf = read_input(a.operands[0])?
+        let rbuf = read_input(a.operands[1])?
+        let both_pq: bool = bts.pq.looks_like_parquet(lbuf.view_of()) && bts.pq.looks_like_parquet(rbuf.view_of())
+        let fast_opt: Option<Table> = if both_pq {
+            if io.explicit_csv {
+                fail BtsError.Usage { msg: "CSV options (--delimiter, --no-header, --ts-unit) do not apply to Parquet file '${input_label(a.operands[0])}'" }
+            }
+            asof_parquet_par(
+                lbuf.view_of(), input_label(a.operands[0]),
+                rbuf.view_of(), input_label(a.operands[1]),
+                lload, rload, opts.clone(),
+            )?
+        } else {
+            .None
+        }
+        match move fast_opt {
+            .Some(tbl) => move tbl,
+            .None => {
+                let left = load_bytes(lbuf.view_of(), a.operands[0], io, lload, [on.clone()], .None)?
+                let right = load_bytes(rbuf.view_of(), a.operands[1], io, rload, [right_on.clone()], .None)?
+                asof_join_par(move left, move right, opts)?
+            },
+        }
+    } else {
+        let left = load_file(a.operands[0], io, lload, [on.clone()], .None)?
+        let right = load_file(a.operands[1], io, rload, [right_on.clone()], .None)?
+        asof_join_par(move left, move right, opts)?
+    }
     emit_table(t, oo, t.num_rows())?
 }
 
@@ -953,8 +979,16 @@ priv fn cmd_bars(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } f
     add_keys(mut load, opts.by)?
     add_unique(mut load, opts.price)
     add_unique(mut load, opts.volume)
-    let t = empty_as_numeric(load_file(a.operands[0], io, load, [opts.ts.clone()], .None)?, [opts.price.clone(), opts.volume.clone()])
-    let out = bars_par(move t, opts)?
+    let buf = read_input(a.operands[0])?
+    let out: Table = if bts.pq.looks_like_parquet(buf.view_of()) {
+        if io.explicit_csv {
+            fail BtsError.Usage { msg: "CSV options (--delimiter, --no-header, --ts-unit) do not apply to Parquet file '${input_label(a.operands[0])}'" }
+        }
+        bars_parquet_par(buf.view_of(), input_label(a.operands[0]), opts)?
+    } else {
+        let t = empty_as_numeric(load_bytes(buf.view_of(), a.operands[0], io, load, [opts.ts.clone()], .None)?, [opts.price.clone(), opts.volume.clone()])
+        bars_par(move t, opts)?
+    }
     emit_table(out, oo, out.num_rows())?
 }
 

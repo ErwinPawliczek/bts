@@ -323,17 +323,31 @@ pub fn Column.take(c: Column, rows: [u64]) -> Column {
 /// Rows `rows` of `c`, where a negative entry yields a null row.
 pub fn Column.take_or_null(c: Column, rows: [i64]) -> Column {
     let k: u64 = rows.len()
-    let vb = ValidityBuilder.new(k)
     let has_nulls: bool = c.validity.is_some()
-    for r in rows {
-        let ok: bool = if r < 0 {
-            false
-        } else if has_nulls && c.validity is .Some(bm) {
-            bm.is_valid(r.to_u64())
-        } else {
-            true
+    let any_neg: bool = false
+    if !has_nulls {
+        for r in rows {
+            if r < 0 {
+                any_neg = true
+                break
+            }
         }
-        vb.push(ok)
+    }
+    let out_valid: Option<NullBitmap> = if !has_nulls && !any_neg {
+        .None
+    } else {
+        let vb = ValidityBuilder.new(k)
+        for r in rows {
+            let ok: bool = if r < 0 {
+                false
+            } else if has_nulls && c.validity is .Some(bm) {
+                bm.is_valid(r.to_u64())
+            } else {
+                true
+            }
+            vb.push(ok)
+        }
+        vb.finish()
     }
     let data: ColumnData = match c.data {
         .Int64 { v } => .Int64 { v: [if r < 0 { 0 } else { v[r.to_u64()] } for r in rows] },
@@ -352,8 +366,120 @@ pub fn Column.take_or_null(c: Column, rows: [i64]) -> Column {
         },
         .Bool { v } => .Bool { v: [if r < 0 { false } else { v[r.to_u64()] } for r in rows] },
     }
-    Column { name: c.name.clone(), data: move data, validity: vb.finish() }
+    Column { name: c.name.clone(), data: move data, validity: move out_valid }
 }
+
+
+@derive(Copy)
+priv struct UnsortedChunk {
+    priv bad: Option<u64>,
+    priv has_val: bool,
+    priv first_idx: u64,
+    priv first_val: i64,
+    priv last_val: i64,
+}
+
+/// Parallel variant of [[first_unsorted]]: returns the exact first out-of-order row, or `.None`.
+pub fn first_unsorted_par(v: [i64], validity: Option<NullBitmap>, threads: u64) -> Option<u64> needs { std.tasks.Tasks } {
+    let n: u64 = v.len()
+    if threads <= 1 || n < 65536 {
+        return first_unsorted(v, validity)
+    }
+    let cuts: Vec<u64> = split_even(n, threads)
+    let chunks: Vec<UnsortedChunk> = par_indexed(threads, threads, |p: u64| -> UnsortedChunk {
+        let a: u64 = cuts[p]
+        let b: u64 = cuts[p + 1]
+        match validity {
+            .None => {
+                if a >= b {
+                    return UnsortedChunk { bad: .None, has_val: false, first_idx: 0, first_val: 0, last_val: 0 }
+                }
+                let prev: i64 = v[a]
+                for i in (a + 1)..b {
+                    let cur: i64 = v[i]
+                    if cur < prev {
+                        return UnsortedChunk { bad: .Some(i), has_val: true, first_idx: a, first_val: v[a], last_val: prev }
+                    }
+                    prev = cur
+                }
+                UnsortedChunk { bad: .None, has_val: true, first_idx: a, first_val: v[a], last_val: prev }
+            },
+            .Some(bm) => {
+                let have: bool = false
+                let fidx: u64 = 0
+                let fval: i64 = 0
+                let prev: i64 = 0
+                for i in a..b {
+                    if bm.is_valid(i) {
+                        let cur: i64 = v[i]
+                        if !have {
+                            have = true
+                            fidx = i
+                            fval = cur
+                            prev = cur
+                        } else {
+                            if cur < prev {
+                                return UnsortedChunk { bad: .Some(i), has_val: true, first_idx: fidx, first_val: fval, last_val: prev }
+                            }
+                            prev = cur
+                        }
+                    }
+                }
+                UnsortedChunk { bad: .None, has_val: have, first_idx: fidx, first_val: fval, last_val: prev }
+            },
+        }
+    })
+    let have_prev: bool = false
+    let prev_last: i64 = 0
+    for ch in chunks {
+        if ch.has_val && have_prev && ch.first_val < prev_last {
+            return .Some(ch.first_idx)
+        }
+        if ch.bad is .Some(idx) {
+            return .Some(idx)
+        }
+        if ch.has_val {
+            have_prev = true
+            prev_last = ch.last_val
+        }
+    }
+    .None
+}
+
+/// Rows `rows` (each `< c.len()`) of `c`, in that order (using `u32` indices).
+pub fn Column.take_u32(c: Column, rows: [u32]) -> Column {
+    let k: u64 = rows.len()
+    let data: ColumnData = match c.data {
+        .Int64 { v } => .Int64 { v: [v[r.to_u64()] for r in rows] },
+        .Float64 { v } => .Float64 { v: [v[r.to_u64()] for r in rows] },
+        .Timestamp { v, unit } => .Timestamp { v: [v[r.to_u64()] for r in rows], unit: unit },
+        .Utf8 { s } => {
+            let total: u64 = 0
+            for r in rows {
+                let ru: u64 = r.to_u64()
+                total += s.offsets[ru + 1] - s.offsets[ru]
+            }
+            let out = StringCol.with_capacity(k, total)
+            for r in rows {
+                out.push(s.get(r.to_u64()))
+            }
+            .Utf8 { s: move out }
+        },
+        .Bool { v } => .Bool { v: [v[r.to_u64()] for r in rows] },
+    }
+    let validity: Option<NullBitmap> = match c.validity {
+        .Some(bm) => {
+            let vb = ValidityBuilder.new(k)
+            for r in rows {
+                vb.push(bm.is_valid(r.to_u64()))
+            }
+            vb.finish()
+        },
+        .None => .None,
+    }
+    Column { name: c.name.clone(), data: move data, validity: move validity }
+}
+
 
 /// Rows `rows` of every column of `t`, in that order.
 pub fn Table.take(t: Table, rows: [u64]) -> Table {

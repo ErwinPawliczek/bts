@@ -1,0 +1,453 @@
+/// Dictionary-native streaming parallel Parquet OHLCV bars.
+///
+/// Each Parquet row group is processed independently across `opts.threads`:
+/// - Single-column dictionary-encoded `--by` keys are aggregated directly on `u32` dictionary codes
+///   without materializing per-row strings or hashing 20M keys.
+/// - `ts`, `price`, and optional `volume` columns are materialized one row group at a time,
+///   checked for per-group time monotonicity, accumulated into OHLCV bars, and immediately dropped.
+/// - Per-row-group bars are then remapped to global group IDs, verified for cross-row-group
+///   monotonicity, and merged deterministically in row-group order.
+/// - Unsorted inputs (with or without `--sort`) and empty files delegate cleanly to
+///   [[decode_parquet_par]] + [[bars_par]] so sorting and error messages match identically.
+namespace bts
+
+priv fn f64_values(c: Column) -> view Vec<f64> from { c } fails { BtsError } {
+    match c.data {
+        .Float64 { v } => v,
+        .Int64 { .. } | .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "expected f64 column" },
+    }
+}
+
+priv fn i64_values(c: Column) -> view Vec<i64> from { c } fails { BtsError } {
+    match c.data {
+        .Int64 { v } => v,
+        .Float64 { .. } | .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "expected i64 column" },
+    }
+}
+
+priv struct RgBars {
+    priv key_cols: Vec<Column>,
+    priv groups: u64,
+    priv st: BarState,
+    priv has_ts: Vec<bool>,
+    priv first_ts: Vec<i64>,
+    priv last_ts: Vec<i64>,
+    priv unsorted: bool,
+}
+
+priv fn bar_pass_rg(
+    ts: [i64],
+    tvalid: Option<NullBitmap>,
+    w: i64,
+    px: [f64],
+    kind: VolKind,
+    vf: [f64],
+    vi: [i64],
+    vvalid: Option<NullBitmap>,
+    gids: [u32],
+    groups: u64,
+) -> (BarState, Vec<bool>, Vec<i64>, Vec<i64>, bool) {
+    let st = new_state(groups)
+    let has_ts: Vec<bool> = Vec.filled(groups, false)
+    let first_ts: Vec<i64> = Vec.filled(groups, 0i64)
+    let last_ts: Vec<i64> = Vec.filled(groups, 0i64)
+    let n: u64 = ts.len()
+    let keyed: bool = gids.len() > 0
+    let has_tnull: bool = tvalid.is_some()
+    for i in 0..n {
+        if has_tnull && tvalid is .Some(tb) && tb.is_null(i) {
+            continue
+        }
+        let t: i64 = ts[i]
+        let g: u64 = if keyed { gids[i].to_u64() } else { 0 }
+        if has_ts[g] {
+            if t < last_ts[g] {
+                return (move st, move has_ts, move first_ts, move last_ts, true)
+            }
+            last_ts[g] = t
+        } else {
+            has_ts[g] = true
+            first_ts[g] = t
+            last_ts[g] = t
+        }
+        let b: i64 = bucket_start(t, w)
+        if !st.active[g] || st.cur[g] != b {
+            if st.active[g] {
+                flush_bar(mut st, g)
+            }
+            start_bar(mut st, g, b)
+        }
+        st.cnt[g] += 1
+        let p: f64 = px[i]
+        if !p.is_nan() {
+            if st.has_px[g] {
+                if p > st.high[g] { st.high[g] = p }
+                if p < st.low[g] { st.low[g] = p }
+            } else {
+                st.open[g] = p
+                st.high[g] = p
+                st.low[g] = p
+                st.has_px[g] = true
+            }
+            st.close[g] = p
+        }
+        match kind {
+            .NoVolume => {},
+            .Float => {
+                let v: f64 = vf[i]
+                if !v.is_nan() {
+                    st.vf[g] += v
+                    st.has_v[g] = true
+                }
+            },
+            .Int => {
+                let ok: bool = match vvalid {
+                    .Some(vb) => vb.is_valid(i),
+                    .None => true,
+                }
+                if ok {
+                    let a: i64 = st.vi[g]
+                    let x: i64 = vi[i]
+                    let s: i64 = a.wrapping_add(x)
+                    if ((a ^ s) & (x ^ s)) < 0 {
+                        st.overflow = true
+                    }
+                    st.vi[g] = s
+                    st.has_v[g] = true
+                }
+            },
+        }
+    }
+    for g in 0..groups {
+        if st.active[g] {
+            flush_bar(mut st, g)
+        }
+    }
+    (move st, move has_ts, move first_ts, move last_ts, false)
+}
+
+/// Compute OHLCV bars directly from an in-memory Parquet file in parallel across row groups.
+pub fn bars_parquet_par(file: [u8], path: str, opts: BarsOptions) -> Table needs { std.tasks.Tasks } fails { BtsError } {
+    let keys: Vec<str> = key_names(opts.by)?
+    let meta = bts.pq.read_metadata(file) catch {
+        e => fail pq_error(path, e),
+    }
+    let load: Vec<str> = Vec.new()
+    load.push(opts.ts.clone())
+    for kn in keys {
+        if !load.contains(kn) { load.push(kn.clone()) }
+    }
+    if !load.contains(opts.price) { load.push(opts.price.clone()) }
+    if !opts.volume.is_empty() && !load.contains(opts.volume) { load.push(opts.volume.clone()) }
+
+    if meta.row_groups.is_empty() || meta.num_rows == 0 {
+        let t = decode_parquet_par(file, path, ParquetOptions { columns: load, max_rows: .None, threads: opts.threads })?
+        return bars_par(move t, opts)?
+    }
+
+    let ts_ci: u64 = resolve_leaf(meta, opts.ts)?
+    let ts_plan: Plan = plan_for(meta.leaves[ts_ci])?
+    let ts_type: ColType = ts_plan.ty
+    match ts_type {
+        .Timestamp { .. } | .Int64 => {},
+        .Float64 | .Utf8 | .Bool => {
+            let t = decode_parquet_par(file, path, ParquetOptions { columns: load, max_rows: .None, threads: opts.threads })?
+            return bars_par(move t, opts)?
+        },
+    }
+    let w: i64 = parse_every(opts.every, ts_type)?
+
+    let px_ci: u64 = resolve_leaf(meta, opts.price)?
+    let px_plan: Plan = plan_for(meta.leaves[px_ci])?
+    if px_plan.ty != .Float64 && px_plan.ty != .Int64 {
+        let t = decode_parquet_par(file, path, ParquetOptions { columns: load, max_rows: .None, threads: opts.threads })?
+        return bars_par(move t, opts)?
+    }
+
+    let has_vol: bool = !opts.volume.is_empty()
+    let vol_ci: u64 = 0
+    let vol_plan: Plan = px_plan
+    let kind: VolKind = .NoVolume
+    if has_vol {
+        vol_ci = resolve_leaf(meta, opts.volume)?
+        vol_plan = plan_for(meta.leaves[vol_ci])?
+        if vol_plan.ty == .Int64 {
+            kind = .Int
+        } else if vol_plan.ty == .Float64 {
+            kind = .Float
+        } else {
+            let t = decode_parquet_par(file, path, ParquetOptions { columns: load, max_rows: .None, threads: opts.threads })?
+            return bars_par(move t, opts)?
+        }
+    }
+
+    let key_cis: Vec<u64> = Vec.with_capacity(keys.len())
+    let key_plans: Vec<Plan> = Vec.with_capacity(keys.len())
+    for kn in keys {
+        let ci: u64 = resolve_leaf(meta, kn)?
+        key_cis.push(ci)
+        key_plans.push(plan_for(meta.leaves[ci])?)
+    }
+
+    let n_rgs: u64 = meta.row_groups.len()
+    let covered: u64 = 0
+    for rg in 0..n_rgs {
+        let r: i64 = meta.row_groups[rg].num_rows
+        if r < 0 {
+            fail pq_error(path, .InvalidThrift)
+        }
+        covered += r.to_u64()
+    }
+    let total: u64 = meta.num_rows.to_u64()
+    if covered != total {
+        fail BtsError.Parquet { path: path.clone(), msg: "row groups hold $covered rows but the footer says $total" }
+    }
+
+    let rg_results: Vec<Result<RgBars, BtsError>> = par_indexed(opts.threads, n_rgs, |rg: u64| -> Result<RgBars, BtsError> {
+        try {
+            let sc = bts.pq.Scratch.new()
+            let gids: Vec<u32> = []
+            let key_cols: Vec<Column> = Vec.with_capacity(keys.len())
+            let groups: u64 = 1
+            if !keys.is_empty() {
+                let from_dict: bool = false
+                if keys.len() == 1 {
+                    let ci: u64 = key_cis[0]
+                    let pl: Plan = key_plans[0]
+                    let dc_opt: Option<bts.pq.DictChunk> = bts.pq.try_decode_dict_chunk(
+                        file, meta, rg, ci, pl.target, pl.ty, meta.leaves[ci].name, mut sc
+                    ) catch {
+                        e => fail BtsError.Parquet {
+                            path: path.clone(),
+                            msg: "column '${meta.leaves[ci].name}', row group $rg: ${e.message()}",
+                        },
+                    }
+                    if dc_opt is .Some(dc) {
+                        let bts.pq.DictChunk { dict, codes } = move dc
+                        if pl.check_u64 {
+                            check_u64_fits(dict, dict.len())?
+                        }
+                        groups = dict.len()
+                        gids = move codes
+                        key_cols.push(move dict)
+                        from_dict = true
+                    }
+                }
+                if !from_dict {
+                    let kt = Table.new()
+                    for ki in 0..keys.len() {
+                        let c = materialize_rg_col(file, path, meta, rg, key_cis[ki], key_plans[ki], mut sc)?
+                        kt.push_column(move c)?
+                    }
+                    let gr = MultiKeyIndex.build(kt, keys, true)?
+                    groups = gr.index.len()
+                    let ord: Vec<u32> = [g.to_u32() for g in 0..groups]
+                    key_cols = gr.index.key_columns(kt, ord)?
+                    gids = move gr.gids
+                }
+            }
+            let tc = materialize_rg_col(file, path, meta, rg, ts_ci, ts_plan, mut sc)?
+            let pxc = materialize_rg_col(file, path, meta, rg, px_ci, px_plan, mut sc)?
+            let px_owned: Vec<f64> = []
+            let px_direct: bool = pxc.validity.is_none() && (match pxc.data { .Float64 { .. } => true, _ => false })
+            if !px_direct {
+                px_owned = numeric_as_f64(pxc)?
+            }
+            let vf_owned: Vec<f64> = []
+            let vi_empty: Vec<i64> = []
+            let vf_empty: Vec<f64> = []
+            let empty_vvalid: Option<NullBitmap> = .None
+            let tv: [i64] = time_values(tc)?.view_of()
+            let pv: [f64] = if px_direct { f64_values(pxc)?.view_of() } else { px_owned.view_of() }
+            let (st, has_ts, first_ts, last_ts, unsorted) = if has_vol {
+                let vc = materialize_rg_col(file, path, meta, rg, vol_ci, vol_plan, mut sc)?
+                match kind {
+                    .Int => {
+                        let vv: [i64] = i64_values(vc)?.view_of()
+                        bar_pass_rg(tv, tc.validity, w, pv, .Int, vf_empty, vv, vc.validity, gids, groups)
+                    },
+                    .Float => {
+                        let vf_direct: bool = vc.validity.is_none() && (match vc.data { .Float64 { .. } => true, _ => false })
+                        if !vf_direct {
+                            vf_owned = numeric_as_f64(vc)?
+                        }
+                        let vfv: [f64] = if vf_direct { f64_values(vc)?.view_of() } else { vf_owned.view_of() }
+                        bar_pass_rg(tv, tc.validity, w, pv, .Float, vfv, vi_empty, empty_vvalid, gids, groups)
+                    },
+                    .NoVolume => bar_pass_rg(tv, tc.validity, w, pv, .NoVolume, vf_empty, vi_empty, empty_vvalid, gids, groups),
+                }
+            } else {
+                bar_pass_rg(tv, tc.validity, w, pv, .NoVolume, vf_empty, vi_empty, empty_vvalid, gids, groups)
+            }
+            .Ok(RgBars {
+                key_cols: move key_cols,
+                groups: groups,
+                st: move st,
+                has_ts: move has_ts,
+                first_ts: move first_ts,
+                last_ts: move last_ts,
+                unsorted: unsorted,
+            })
+        } catch {
+            err => .Err(err),
+        }
+    })
+
+    let rgs: Vec<RgBars> = Vec.with_capacity(n_rgs)
+    let any_unsorted: bool = false
+    for r in move rg_results {
+        match move r {
+            .Ok(rb) => {
+                if rb.unsorted { any_unsorted = true }
+                rgs.push(move rb)
+            },
+            .Err(e) => fail e,
+        }
+    }
+    if any_unsorted {
+        let t = decode_parquet_par(file, path, ParquetOptions { columns: load, max_rows: .None, threads: opts.threads })?
+        return bars_par(move t, opts)?
+    }
+
+    if keys.is_empty() {
+        // Check cross-RG monotonicity for single group.
+        let prev_has: bool = false
+        let prev_last: i64 = 0
+        for rg in 0..rgs.len() {
+            if rgs[rg].has_ts[0] {
+                if prev_has && rgs[rg].first_ts[0] < prev_last {
+                    let t = decode_parquet_par(file, path, ParquetOptions { columns: load, max_rows: .None, threads: opts.threads })?
+                    return bars_par(move t, opts)?
+                }
+                prev_has = true
+                prev_last = rgs[rg].last_ts[0]
+            }
+        }
+        let parts: Vec<BarState> = Vec.with_capacity(rgs.len())
+        for rb in move rgs {
+            let RgBars { st, .. } = move rb
+            parts.push(move st)
+        }
+        let st = merge_bar_chunks(move parts, 1, kind)
+        if st.overflow {
+            fail BtsError.Invalid { msg: "integer overflow summing volume column '${opts.volume}'" }
+        }
+        let bucket_col: Column = match ts_type {
+            .Timestamp { unit } => Column.from_timestamps("bucket", st.o_bucket.clone(), unit),
+            .Int64 | .Float64 | .Utf8 | .Bool => Column.from_i64("bucket", st.o_bucket.clone()),
+        }
+        let cols: Vec<Column> = [bucket_col]
+        let px_ok: Option<NullBitmap> = NullBitmap.from_flags(st.o_px_ok)
+        cols.push(Column.from_f64("open", st.o_open.clone()).with_validity(px_ok.clone())?)
+        cols.push(Column.from_f64("high", st.o_high.clone()).with_validity(px_ok.clone())?)
+        cols.push(Column.from_f64("low", st.o_low.clone()).with_validity(px_ok.clone())?)
+        cols.push(Column.from_f64("close", st.o_close.clone()).with_validity(px_ok.clone())?)
+        match kind {
+            .NoVolume => {},
+            .Float => cols.push(Column.from_f64("volume", st.o_vf.clone()).with_validity(NullBitmap.from_flags(st.o_v_ok))?),
+            .Int => cols.push(Column.from_i64("volume", st.o_vi.clone()).with_validity(NullBitmap.from_flags(st.o_v_ok))?),
+        }
+        cols.push(Column.from_i64("count", st.o_cnt.clone()))
+        return Table.from_columns(move cols)?
+    }
+
+    // Keyed: merge per-RG key dictionaries into global MultiKeyIndex.
+    let n_keys: u64 = keys.len()
+    let key_parts: Vec<Vec<Column>> = Vec.with_capacity(n_keys)
+    for _ki in 0..n_keys {
+        key_parts.push(Vec.with_capacity(n_rgs))
+    }
+    let rg_offsets: Vec<u64> = Vec.with_capacity(n_rgs)
+    let cur_off: u64 = 0
+    let rg_states: Vec<BarState> = Vec.with_capacity(n_rgs)
+    let rg_has_ts: Vec<Vec<bool>> = Vec.with_capacity(n_rgs)
+    let rg_first_ts: Vec<Vec<i64>> = Vec.with_capacity(n_rgs)
+    let rg_last_ts: Vec<Vec<i64>> = Vec.with_capacity(n_rgs)
+    for rb in move rgs {
+        let RgBars { key_cols, groups, st, has_ts, first_ts, last_ts, .. } = move rb
+        rg_offsets.push(cur_off)
+        cur_off += groups
+        let ki: u64 = 0
+        for kc in move key_cols {
+            key_parts[ki].push(move kc)
+            ki += 1
+        }
+        rg_states.push(move st)
+        rg_has_ts.push(move has_ts)
+        rg_first_ts.push(move first_ts)
+        rg_last_ts.push(move last_ts)
+    }
+    let merged_keys = Table.new()
+    let ki: u64 = 0
+    for parts in move key_parts {
+        merged_keys.push_column(Column.concat(keys[ki], key_plans[ki].ty, move parts))?
+        ki += 1
+    }
+    let gr = MultiKeyIndex.build(merged_keys, keys, true)?
+    let global_groups: u64 = gr.index.len()
+
+    // Check cross-RG monotonicity per global group.
+    let prev_has: Vec<bool> = Vec.filled(global_groups, false)
+    let prev_last: Vec<i64> = Vec.filled(global_groups, 0i64)
+    for rg in 0..n_rgs {
+        let off: u64 = rg_offsets[rg]
+        let pg: u64 = rg_has_ts[rg].len()
+        for j in 0..pg {
+            if !rg_has_ts[rg][j] {
+                continue
+            }
+            let g: u64 = gr.gids[off + j].to_u64()
+            if prev_has[g] && rg_first_ts[rg][j] < prev_last[g] {
+                let t = decode_parquet_par(file, path, ParquetOptions { columns: load, max_rows: .None, threads: opts.threads })?
+                return bars_par(move t, opts)?
+            }
+            prev_has[g] = true
+            prev_last[g] = rg_last_ts[rg][j]
+        }
+    }
+
+    // Remap per-RG bar group IDs to global group IDs and merge in RG order.
+    for rg in 0..n_rgs {
+        let off: u64 = rg_offsets[rg]
+        let m: u64 = rg_states[rg].o_gid.len()
+        for k in 0..m {
+            let lg: u64 = rg_states[rg].o_gid[k].to_u64()
+            rg_states[rg].o_gid[k] = gr.gids[off + lg]
+        }
+    }
+    let st = merge_bar_chunks(move rg_states, global_groups, kind)
+    if st.overflow {
+        fail BtsError.Invalid { msg: "integer overflow summing volume column '${opts.volume}'" }
+    }
+
+    let bucket_col: Column = match ts_type {
+        .Timestamp { unit } => Column.from_timestamps("bucket", st.o_bucket.clone(), unit),
+        .Int64 | .Float64 | .Utf8 | .Bool => Column.from_i64("bucket", st.o_bucket.clone()),
+    }
+    let cols: Vec<Column> = [bucket_col]
+    for kc in move gr.index.key_columns(merged_keys, st.o_gid)? {
+        cols.push(move kc)
+    }
+    let px_ok: Option<NullBitmap> = NullBitmap.from_flags(st.o_px_ok)
+    cols.push(Column.from_f64("open", st.o_open.clone()).with_validity(px_ok.clone())?)
+    cols.push(Column.from_f64("high", st.o_high.clone()).with_validity(px_ok.clone())?)
+    cols.push(Column.from_f64("low", st.o_low.clone()).with_validity(px_ok.clone())?)
+    cols.push(Column.from_f64("close", st.o_close.clone()).with_validity(px_ok.clone())?)
+    match kind {
+        .NoVolume => {},
+        .Float => cols.push(Column.from_f64("volume", st.o_vf.clone()).with_validity(NullBitmap.from_flags(st.o_v_ok))?),
+        .Int => cols.push(Column.from_i64("volume", st.o_vi.clone()).with_validity(NullBitmap.from_flags(st.o_v_ok))?),
+    }
+    cols.push(Column.from_i64("count", st.o_cnt.clone()))
+    let out = Table.from_columns(move cols)?
+
+    let ranks: Vec<u32> = group_ranks(gr.index.sorted_groups(merged_keys)?)
+    let perm: Vec<u64> = [i for i in 0..st.o_bucket.len()]
+    let bk = st.o_bucket
+    let gd = st.o_gid
+    perm.sort_by { a, b =>
+        let c: Ordering = bk[a].cmp(bk[b])
+        if c == .Equal { ranks[gd[a].to_u64()].cmp(ranks[gd[b].to_u64()]) } else { c }
+    }
+    if is_identity(perm) { out } else { out.take(perm) }
+}

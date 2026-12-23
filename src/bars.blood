@@ -115,42 +115,42 @@ pub fn numeric_as_f64(c: Column) -> Vec<f64> fails { BtsError } {
 
 /// Kind of volume input.
 @derive(Copy, Eq)
-priv enum VolKind {
+enum VolKind {
     NoVolume,
     Float,
     Int,
 }
 
 /// Per-group running bar plus the finished bars, as parallel vectors.
-priv struct BarState {
+struct BarState {
     // Running bar per group.
-    priv active: Vec<bool>,
-    priv cur: Vec<i64>,
-    priv open: Vec<f64>,
-    priv high: Vec<f64>,
-    priv low: Vec<f64>,
-    priv close: Vec<f64>,
-    priv has_px: Vec<bool>,
-    priv vf: Vec<f64>,
-    priv vi: Vec<i64>,
-    priv has_v: Vec<bool>,
-    priv cnt: Vec<i64>,
+    active: Vec<bool>,
+    cur: Vec<i64>,
+    open: Vec<f64>,
+    high: Vec<f64>,
+    low: Vec<f64>,
+    close: Vec<f64>,
+    has_px: Vec<bool>,
+    vf: Vec<f64>,
+    vi: Vec<i64>,
+    has_v: Vec<bool>,
+    cnt: Vec<i64>,
     // Finished bars.
-    priv o_bucket: Vec<i64>,
-    priv o_gid: Vec<u32>,
-    priv o_open: Vec<f64>,
-    priv o_high: Vec<f64>,
-    priv o_low: Vec<f64>,
-    priv o_close: Vec<f64>,
-    priv o_px_ok: Vec<bool>,
-    priv o_vf: Vec<f64>,
-    priv o_vi: Vec<i64>,
-    priv o_v_ok: Vec<bool>,
-    priv o_cnt: Vec<i64>,
-    priv overflow: bool,
+    o_bucket: Vec<i64>,
+    o_gid: Vec<u32>,
+    o_open: Vec<f64>,
+    o_high: Vec<f64>,
+    o_low: Vec<f64>,
+    o_close: Vec<f64>,
+    o_px_ok: Vec<bool>,
+    o_vf: Vec<f64>,
+    o_vi: Vec<i64>,
+    o_v_ok: Vec<bool>,
+    o_cnt: Vec<i64>,
+    overflow: bool,
 }
 
-priv fn new_state(groups: u64) -> BarState {
+fn new_state(groups: u64) -> BarState {
     BarState {
         active: Vec.filled(groups, false),
         cur: Vec.filled(groups, 0i64),
@@ -178,7 +178,7 @@ priv fn new_state(groups: u64) -> BarState {
     }
 }
 
-priv fn flush_bar(mut st: BarState, g: u64) {
+fn flush_bar(mut st: BarState, g: u64) {
     st.o_bucket.push(st.cur[g])
     st.o_gid.push(g.to_u32())
     st.o_open.push(st.open[g])
@@ -192,7 +192,7 @@ priv fn flush_bar(mut st: BarState, g: u64) {
     st.o_cnt.push(st.cnt[g])
 }
 
-priv fn start_bar(mut st: BarState, g: u64, b: i64) {
+fn start_bar(mut st: BarState, g: u64, b: i64) {
     st.active[g] = true
     st.cur[g] = b
     st.has_px[g] = false
@@ -207,7 +207,7 @@ priv fn start_bar(mut st: BarState, g: u64, b: i64) {
 }
 
 /// One pass over rows in time order (within each group). `gids` empty means a single group.
-priv fn bar_pass(ts: [i64], tvalid: Option<NullBitmap>, w: i64, px: [f64], kind: VolKind, vf: [f64], vi: [i64], vvalid: Option<NullBitmap>, gids: [u32], groups: u64) -> BarState {
+fn bar_pass(ts: [i64], tvalid: Option<NullBitmap>, w: i64, px: [f64], kind: VolKind, vf: [f64], vi: [i64], vvalid: Option<NullBitmap>, gids: [u32], groups: u64) -> BarState {
     let st = new_state(groups)
     let n: u64 = ts.len()
     let keyed: bool = gids.len() > 0
@@ -364,6 +364,156 @@ priv fn bar_pass_slice(
     st
 }
 
+
+/// Process rows `[row_a, row_b)` across all `groups` in time order (within each group).
+fn bar_pass_range(
+    ts: [i64], tvalid: Option<NullBitmap>, w: i64,
+    px: [f64], kind: VolKind, vf: [f64], vi: [i64], vvalid: Option<NullBitmap>,
+    gids: [u32], groups: u64, row_a: u64, row_b: u64,
+) -> BarState {
+    let st = new_state(groups)
+    let keyed: bool = gids.len() > 0
+    let has_tnull: bool = tvalid.is_some()
+    for i in row_a..row_b {
+        if has_tnull && tvalid is .Some(tb) && tb.is_null(i) {
+            continue
+        }
+        let b: i64 = bucket_start(ts[i], w)
+        let g: u64 = if keyed { gids[i].to_u64() } else { 0 }
+        if !st.active[g] || st.cur[g] != b {
+            if st.active[g] {
+                flush_bar(mut st, g)
+            }
+            start_bar(mut st, g, b)
+        }
+        st.cnt[g] += 1
+        let p: f64 = px[i]
+        if !p.is_nan() {
+            if st.has_px[g] {
+                if p > st.high[g] { st.high[g] = p }
+                if p < st.low[g] { st.low[g] = p }
+            } else {
+                st.open[g] = p
+                st.high[g] = p
+                st.low[g] = p
+                st.has_px[g] = true
+            }
+            st.close[g] = p
+        }
+        match kind {
+            .NoVolume => {},
+            .Float => {
+                let v: f64 = vf[i]
+                if !v.is_nan() {
+                    st.vf[g] += v
+                    st.has_v[g] = true
+                }
+            },
+            .Int => {
+                let ok: bool = match vvalid {
+                    .Some(vb) => vb.is_valid(i),
+                    .None => true,
+                }
+                if ok {
+                    let a: i64 = st.vi[g]
+                    let x: i64 = vi[i]
+                    let s: i64 = a.wrapping_add(x)
+                    if ((a ^ s) & (x ^ s)) < 0 {
+                        st.overflow = true
+                    }
+                    st.vi[g] = s
+                    st.has_v[g] = true
+                }
+            },
+        }
+    }
+    for g in 0..groups {
+        if st.active[g] {
+            flush_bar(mut st, g)
+        }
+    }
+    st
+}
+
+/// Merge chronologically ordered per-chunk bar states (whose `o_gid` are already in global
+/// `0..groups` space), combining any `(group, bucket)` bar split across chunk boundaries.
+fn merge_bar_chunks(move parts: Vec<BarState>, groups: u64, kind: VolKind) -> BarState {
+    let out = new_state(0)
+    let has_last: Vec<bool> = Vec.filled(groups, false)
+    let last_idx: Vec<u64> = Vec.filled(groups, 0u64)
+    for p in move parts {
+        if p.overflow {
+            out.overflow = true
+        }
+        let m: u64 = p.o_bucket.len()
+        for k in 0..m {
+            let b: i64 = p.o_bucket[k]
+            let g32: u32 = p.o_gid[k]
+            let g: u64 = g32.to_u64()
+            if has_last[g] && out.o_bucket[last_idx[g]] == b {
+                let idx: u64 = last_idx[g]
+                out.o_cnt[idx] += p.o_cnt[k]
+                if p.o_px_ok[k] {
+                    if out.o_px_ok[idx] {
+                        if p.o_high[k] > out.o_high[idx] { out.o_high[idx] = p.o_high[k] }
+                        if p.o_low[k] < out.o_low[idx] { out.o_low[idx] = p.o_low[k] }
+                        out.o_close[idx] = p.o_close[k]
+                    } else {
+                        out.o_open[idx] = p.o_open[k]
+                        out.o_high[idx] = p.o_high[k]
+                        out.o_low[idx] = p.o_low[k]
+                        out.o_close[idx] = p.o_close[k]
+                        out.o_px_ok[idx] = true
+                    }
+                }
+                if p.o_v_ok[k] {
+                    match kind {
+                        .NoVolume => {},
+                        .Float => {
+                            if out.o_v_ok[idx] {
+                                out.o_vf[idx] += p.o_vf[k]
+                            } else {
+                                out.o_vf[idx] = p.o_vf[k]
+                                out.o_v_ok[idx] = true
+                            }
+                        },
+                        .Int => {
+                            if out.o_v_ok[idx] {
+                                let a: i64 = out.o_vi[idx]
+                                let x: i64 = p.o_vi[k]
+                                let s: i64 = a.wrapping_add(x)
+                                if ((a ^ s) & (x ^ s)) < 0 {
+                                    out.overflow = true
+                                }
+                                out.o_vi[idx] = s
+                            } else {
+                                out.o_vi[idx] = p.o_vi[k]
+                                out.o_v_ok[idx] = true
+                            }
+                        },
+                    }
+                }
+            } else {
+                let idx: u64 = out.o_bucket.len()
+                out.o_bucket.push(b)
+                out.o_gid.push(g32)
+                out.o_open.push(p.o_open[k])
+                out.o_high.push(p.o_high[k])
+                out.o_low.push(p.o_low[k])
+                out.o_close.push(p.o_close[k])
+                out.o_px_ok.push(p.o_px_ok[k])
+                out.o_vf.push(p.o_vf[k])
+                out.o_vi.push(p.o_vi[k])
+                out.o_v_ok.push(p.o_v_ok[k])
+                out.o_cnt.push(p.o_cnt[k])
+                has_last[g] = true
+                last_idx[g] = idx
+            }
+        }
+    }
+    out
+}
+
 priv fn merge_bar_states(move parts: Vec<BarState>) -> BarState {
     let out = new_state(0)
     for p in move parts {
@@ -424,8 +574,14 @@ pub fn bars_par(move t: Table, opts: BarsOptions) -> Table needs { std.tasks.Tas
     let st: BarState = match grouping {
         .Some(gr) => {
             let groups: u64 = gr.index.len()
-            if groups <= 1 || n < 65536 {
+            if n < 65536 || groups == 0 {
                 bar_pass(tv, tc.validity, w, px, kind, vf, vi, vvalid, gr.gids, groups)
+            } else if groups * opts.threads <= 1_000_000 {
+                let cuts: Vec<u64> = split_even(n, opts.threads)
+                let sub: Vec<BarState> = par_indexed(opts.threads, opts.threads, |p: u64| -> BarState {
+                    bar_pass_range(tv, tc.validity, w, px, kind, vf, vi, vvalid, gr.gids, groups, cuts[p], cuts[p + 1])
+                })
+                merge_bar_chunks(move sub, groups, kind)
             } else {
                 let parts: u64 = if opts.threads < groups { opts.threads } else { groups }
                 let gb: Vec<u64> = split_even(groups, parts)

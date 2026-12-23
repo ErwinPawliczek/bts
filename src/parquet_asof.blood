@@ -1,0 +1,277 @@
+/// Dictionary-native Parquet key path for `asof --by`.
+///
+/// When both inputs are Parquet files and `--by` is a single dictionary-encoded column of
+/// matching type:
+/// - Each side's `--by` column is decoded as per-row-group `(dict, codes)` via
+///   [[bts.pq.try_decode_dict_chunk]].
+/// - The global [[MultiKeyIndex]] is built and probed over the concatenated tiny dictionaries
+///   (e.g. 20k strings instead of 40M strings), and per-row group IDs are remapped in parallel.
+/// - `right`'s `--by` column is never materialized into a 20M-row string column unless explicitly
+///   requested in `--right-cols`.
+/// - Any non-dictionary row group, type mismatch, empty file, or unsorted input falls back cleanly
+///   to `decode_parquet_par` + `asof_join_par`.
+namespace bts
+
+priv struct DictRg {
+    priv dict: Column,
+    priv codes: Vec<u32>,
+}
+
+priv fn decode_dict_rgs(
+    file: [u8],
+    path: str,
+    meta: bts.pq.FileMetaData,
+    ci: u64,
+    pl: Plan,
+    threads: u64,
+) -> Option<Vec<DictRg>> needs { std.tasks.Tasks } fails { BtsError } {
+    let n_rgs: u64 = meta.row_groups.len()
+    let res: Vec<Result<Option<DictRg>, BtsError>> = par_indexed(threads, n_rgs, |rg: u64| -> Result<Option<DictRg>, BtsError> {
+        try {
+            let sc = bts.pq.Scratch.new()
+            let dc_opt: Option<bts.pq.DictChunk> = bts.pq.try_decode_dict_chunk(
+                file, meta, rg, ci, pl.target, pl.ty, meta.leaves[ci].name, mut sc
+            ) catch {
+                e => fail BtsError.Parquet {
+                    path: path.clone(),
+                    msg: "column '${meta.leaves[ci].name}', row group $rg: ${e.message()}",
+                },
+            }
+            match move dc_opt {
+                .Some(dc) => {
+                    let bts.pq.DictChunk { dict, codes } = move dc
+                    if pl.check_u64 {
+                        check_u64_fits(dict, dict.len())?
+                    }
+                    .Ok(.Some(DictRg { dict: move dict, codes: move codes }))
+                },
+                .None => .Ok(.None),
+            }
+        } catch {
+            err => .Err(err),
+        }
+    })
+    let out: Vec<DictRg> = Vec.with_capacity(n_rgs)
+    for r in move res {
+        match move r {
+            .Ok(.Some(d)) => out.push(move d),
+            .Ok(.None) => return .None,
+            .Err(e) => fail e,
+        }
+    }
+    .Some(out)
+}
+
+priv fn remap_codes_par(
+    codes_rgs: [Vec<u32>],
+    rg_offsets: [u64],
+    dict_gids: [u32],
+    total_rows: u64,
+    threads: u64,
+) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n_rgs: u64 = codes_rgs.len()
+    let parts: Vec<Vec<u32>> = par_indexed(threads, n_rgs, |rg: u64| -> Vec<u32> {
+        let off: u64 = rg_offsets[rg]
+        let cs: [u32] = codes_rgs[rg].view_of()
+        let m: u64 = cs.len()
+        let out: Vec<u32> = Vec.with_capacity(m)
+        for i in 0..m {
+            out.push(dict_gids[off + cs[i].to_u64()])
+        }
+        out
+    })
+    let out: Vec<u32> = Vec.with_capacity(total_rows)
+    for part in move parts {
+        out.append_move(move part)
+    }
+    out
+}
+
+priv fn materialize_from_dict_par(
+    name: str,
+    ty: ColType,
+    dicts: [Column],
+    codes_rgs: [Vec<u32>],
+    threads: u64,
+) -> Column needs { std.tasks.Tasks } {
+    let n_rgs: u64 = dicts.len()
+    let parts: Vec<Column> = par_indexed(threads, n_rgs, |rg: u64| -> Column {
+        dicts[rg].take_u32(codes_rgs[rg].view_of())
+    })
+    Column.concat(name, ty, move parts)
+}
+
+/// Fast dictionary-native Parquet as-of join for single-column `--by`.
+/// Returns `.None` when the general `decode_parquet_par` + `asof_join_par` path should run.
+pub fn asof_parquet_par(
+    left_file: [u8], left_path: str,
+    right_file: [u8], right_path: str,
+    lload: [str], rload: [str],
+    opts: AsofOptions,
+) -> Option<Table> needs { std.tasks.Tasks } fails { BtsError } {
+    let keys: Vec<str> = key_names(opts.by)?
+    if keys.len() != 1 {
+        return .None
+    }
+    let by_col: str = keys[0].clone()
+    let lmeta = bts.pq.read_metadata(left_file) catch { e => fail pq_error(left_path, e) }
+    let rmeta = bts.pq.read_metadata(right_file) catch { e => fail pq_error(right_path, e) }
+    if lmeta.row_groups.is_empty() || rmeta.row_groups.is_empty() || lmeta.num_rows == 0 || rmeta.num_rows == 0 {
+        return .None
+    }
+    let l_by_ci: u64 = resolve_leaf(lmeta, by_col)?
+    let r_by_ci: u64 = resolve_leaf(rmeta, by_col)?
+    let l_by_plan: Plan = plan_for(lmeta.leaves[l_by_ci])?
+    let r_by_plan: Plan = plan_for(rmeta.leaves[r_by_ci])?
+    if l_by_plan.ty != r_by_plan.ty {
+        return .None
+    }
+    // Check row group coverage on both files.
+    let l_total: u64 = lmeta.num_rows.to_u64()
+    let r_total: u64 = rmeta.num_rows.to_u64()
+    let l_cov: u64 = 0
+    for rg in lmeta.row_groups {
+        if rg.num_rows < 0 { fail pq_error(left_path, .InvalidThrift) }
+        l_cov += rg.num_rows.to_u64()
+    }
+    if l_cov != l_total {
+        fail BtsError.Parquet { path: left_path.clone(), msg: "row groups hold $l_cov rows but the footer says $l_total" }
+    }
+    let r_cov: u64 = 0
+    for rg in rmeta.row_groups {
+        if rg.num_rows < 0 { fail pq_error(right_path, .InvalidThrift) }
+        r_cov += rg.num_rows.to_u64()
+    }
+    if r_cov != r_total {
+        fail BtsError.Parquet { path: right_path.clone(), msg: "row groups hold $r_cov rows but the footer says $r_total" }
+    }
+
+    // 1. Decode dictionary chunks for right's --by column.
+    let r_rgs: Vec<DictRg> = match decode_dict_rgs(right_file, right_path, rmeta, r_by_ci, r_by_plan, opts.threads)? {
+        .Some(v) => move v,
+        .None => return .None,
+    }
+    // 2. Decode dictionary chunks for left's --by column.
+    let l_rgs: Vec<DictRg> = match decode_dict_rgs(left_file, left_path, lmeta, l_by_ci, l_by_plan, opts.threads)? {
+        .Some(v) => move v,
+        .None => return .None,
+    }
+
+    let r_dicts: Vec<Column> = Vec.with_capacity(r_rgs.len())
+    let r_codes: Vec<Vec<u32>> = Vec.with_capacity(r_rgs.len())
+    let r_offs: Vec<u64> = Vec.with_capacity(r_rgs.len())
+    let r_off: u64 = 0
+    for d in move r_rgs {
+        let DictRg { dict, codes } = move d
+        r_offs.push(r_off)
+        r_off += dict.len()
+        r_dicts.push(move dict)
+        r_codes.push(move codes)
+    }
+
+    let l_dicts: Vec<Column> = Vec.with_capacity(l_rgs.len())
+    let l_codes: Vec<Vec<u32>> = Vec.with_capacity(l_rgs.len())
+    let l_offs: Vec<u64> = Vec.with_capacity(l_rgs.len())
+    let l_off: u64 = 0
+    for d in move l_rgs {
+        let DictRg { dict, codes } = move d
+        l_offs.push(l_off)
+        l_off += dict.len()
+        l_dicts.push(move dict)
+        l_codes.push(move codes)
+    }
+
+    let need_r_by: bool = !opts.right_cols.is_empty() && opts.right_cols.contains(by_col)
+    let need_l_by: bool = opts.left_cols.is_empty() || opts.left_cols.contains(by_col)
+
+    // Materialize by_col only if needed in output (never for right unless requested in --right-cols).
+    let l_by_col_opt: Option<Column> = if need_l_by {
+        .Some(materialize_from_dict_par(by_col, l_by_plan.ty, l_dicts, l_codes, opts.threads))
+    } else {
+        .None
+    }
+    let r_by_col_opt: Option<Column> = if need_r_by {
+        .Some(materialize_from_dict_par(by_col, r_by_plan.ty, r_dicts, r_codes, opts.threads))
+    } else {
+        .None
+    }
+
+    // Build global MultiKeyIndex over concatenated right dictionaries (tiny!).
+    let r_merged_tbl = Table.new()
+    r_merged_tbl.push_column(Column.concat(by_col, r_by_plan.ty, move r_dicts))?
+    let r_gr = MultiKeyIndex.build(r_merged_tbl, keys, false)?
+    let groups: u64 = r_gr.index.len()
+    let rg_gids: Vec<u32> = remap_codes_par(r_codes, r_offs, r_gr.gids, r_total, opts.threads)
+
+    // Probe concatenated left dictionaries against right's MultiKeyIndex (tiny!).
+    let l_merged_tbl = Table.new()
+    l_merged_tbl.push_column(Column.concat(by_col, l_by_plan.ty, move l_dicts))?
+    let l_dict_gids: Vec<u32> = r_gr.index.probe(r_merged_tbl, l_merged_tbl)?
+    let lg_gids: Vec<u32> = remap_codes_par(l_codes, l_offs, l_dict_gids, l_total, opts.threads)
+
+    // Decode all other needed columns from left and right.
+    let l_non_by: Vec<str> = Vec.new()
+    if lload.len() > 0 {
+        for c in lload {
+            if c != by_col { l_non_by.push(c.clone()) }
+        }
+    } else {
+        for lf in lmeta.leaves {
+            if lf.name != by_col { l_non_by.push(lf.name.clone()) }
+        }
+    }
+    let r_non_by: Vec<str> = Vec.new()
+    if rload.len() > 0 {
+        for c in rload {
+            if c != by_col { r_non_by.push(c.clone()) }
+        }
+    } else {
+        for lf in rmeta.leaves {
+            if lf.name != by_col { r_non_by.push(lf.name.clone()) }
+        }
+    }
+
+    let left_raw = decode_parquet_par(left_file, left_path, ParquetOptions { columns: l_non_by, max_rows: .None, threads: opts.threads })?
+    let right_raw = decode_parquet_par(right_file, right_path, ParquetOptions { columns: r_non_by, max_rows: .None, threads: opts.threads })?
+
+    // Re-attach by_col in original schema order (when left_cols is empty, schema order matters).
+    let left: Table = if l_by_col_opt is .Some(lbc) {
+        if opts.left_cols.is_empty() {
+            let cols: Vec<Column> = Vec.with_capacity(left_raw.num_cols() + 1)
+            let by_opt: Option<Column> = .Some(move lbc)
+            let idx_raw: u64 = 0
+            let raw_cols: Vec<Column> = move left_raw.columns
+            let raw_it: Vec<Option<Column>> = Vec.with_capacity(raw_cols.len())
+            for c in move raw_cols {
+                raw_it.push(.Some(move c))
+            }
+            for lf in lmeta.leaves {
+                if lf.name == by_col {
+                    if std.mem.replace(mut by_opt, .None) is .Some(c) {
+                        cols.push(move c)
+                    }
+                } else {
+                    if std.mem.replace(mut raw_it[idx_raw], .None) is .Some(c) {
+                        cols.push(move c)
+                    }
+                    idx_raw += 1
+                }
+            }
+            Table.from_columns(move cols)?
+        } else {
+            left_raw.push_column(move lbc)?
+            move left_raw
+        }
+    } else {
+        move left_raw
+    }
+
+    let right: Table = if r_by_col_opt is .Some(rbc) {
+        right_raw.push_column(move rbc)?
+        move right_raw
+    } else {
+        move right_raw
+    }
+
+    asof_join_pregrouped_par(move left, move right, lg_gids, rg_gids, groups, keys, opts)?
+}

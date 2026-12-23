@@ -42,7 +42,7 @@ priv fn compact_accum(acc: Accum, keep: [u64]) -> Accum {
     out
 }
 
-priv fn resolve_leaf(meta: bts.pq.FileMetaData, want: str) -> u64 fails { BtsError } {
+fn resolve_leaf(meta: bts.pq.FileMetaData, want: str) -> u64 fails { BtsError } {
     for i in 0..meta.leaves.len() {
         if meta.leaves[i].name == want {
             return i
@@ -52,7 +52,7 @@ priv fn resolve_leaf(meta: bts.pq.FileMetaData, want: str) -> u64 fails { BtsErr
     fail BtsError.ColumnNotFound { name: want.clone(), available: std.text.join(names, ", ") }
 }
 
-priv fn materialize_rg_col(
+fn materialize_rg_col(
     file: [u8],
     path: str,
     meta: bts.pq.FileMetaData,
