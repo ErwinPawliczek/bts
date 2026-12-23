@@ -19,6 +19,8 @@ pub enum BtsError {
     Usage { msg: str }
     /// A library call with inconsistent arguments (for example mismatched column lengths).
     Invalid { msg: str }
+    /// A time-series operation got timestamps out of order (and `--sort` was not given).
+    Unsorted { msg: str }
 }
 
 /// One-line description of `e`, suitable for `error: <message>` output.
@@ -31,6 +33,7 @@ pub fn BtsError.message(e: BtsError) -> str {
         .Unsupported { msg } => "unsupported: $msg",
         .Usage { msg } => msg.clone(),
         .Invalid { msg } => msg.clone(),
+        .Unsorted { msg } => msg.clone(),
     }
 }
 

@@ -1,0 +1,355 @@
+/// `KeyIndex`: open-addressing hash interning of `Int64`, `Timestamp`, or `Utf8` key columns into
+/// dense group ids (`u32`), shared by `asof --by`, `bars --by`, `rolling --by`, and `groupby`.
+///
+/// - String keys are hashed and compared as slices of `StringCol.bytes`: no per-row allocation.
+///   A group remembers one representative row of the column it was built from.
+/// - Linear probing over a power-of-two slot table kept at most half full.
+/// - Null keys either form their own group (`null_group: true`, SQL `GROUP BY` semantics) or get
+///   `NO_GROUP` (as-of matching, where a null key never matches).
+namespace bts
+
+/// Group id for rows that belong to no group (null key without a null group, or a probe miss).
+pub const NO_GROUP: u32 = 4294967295
+
+priv const HASH_K1: u64 = 0x9E3779B97F4A7C15
+priv const HASH_K2: u64 = 0xBF58476D1CE4E5B9
+priv const HASH_K3: u64 = 0x94D049BB133111EB
+
+/// Mix a 64-bit key into a well-distributed hash.
+@overflow(wrap)
+@inline
+priv fn hash_u64(x: u64) -> u64 {
+    let h: u64 = (x ^ (x >> 30)) * HASH_K2
+    h = (h ^ (h >> 27)) * HASH_K3
+    h ^ (h >> 31)
+}
+
+/// Hash a byte string, eight bytes at a time.
+@overflow(wrap)
+priv fn hash_bytes(b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    let h: u64 = HASH_K1 ^ n
+    let i: u64 = 0
+    while i + 8 <= n {
+        h = (h ^ std.bytes.load_u64_le(b, i)) * HASH_K1
+        h = h.rotate_left(31)
+        i += 8
+    }
+    let tail: u64 = 0
+    let sh: u64 = 0
+    while i < n {
+        tail = tail | (b[i].to_u64() << sh)
+        sh += 8
+        i += 1
+    }
+    hash_u64((h ^ tail) * HASH_K1)
+}
+
+/// Kind of key a [[KeyIndex]] holds.
+@derive(Copy, Eq, Show)
+pub enum KeyKind {
+    Int,
+    Str,
+}
+
+/// Key kind of a column usable as a grouping key (`Int64`, `Timestamp`, `Utf8`).
+pub fn key_kind(c: Column) -> KeyKind fails { BtsError } {
+    match c.data {
+        .Int64 { .. } | .Timestamp { .. } => .Int,
+        .Utf8 { .. } => .Str,
+        .Float64 { .. } => fail BtsError.Unsupported { msg: "key column '${c.name}' is f64; keys must be i64, timestamp, or str" },
+    }
+}
+
+/// Dense interning of a key column's distinct values.
+pub struct KeyIndex {
+    /// `gid + 1` per slot; `0` marks an empty slot.
+    priv slots: Vec<u32>,
+    priv mask: u64,
+    /// Per group: the key's hash.
+    priv hashes: Vec<u64>,
+    /// Per group: the key value (`Int` keys) or `0`.
+    priv ints: Vec<i64>,
+    /// Per group: a row of the build column holding the key (used to compare `Str` keys).
+    priv reps: Vec<u64>,
+    priv kind: KeyKind,
+    /// The group of null keys, or `NO_GROUP`.
+    pub null_group: u32,
+}
+
+/// Number of groups (including the null group, if any).
+pub fn KeyIndex.len(ix: KeyIndex) -> u64 {
+    ix.reps.len()
+}
+
+priv fn new_index(kind: KeyKind, expected: u64) -> KeyIndex {
+    let cap: u64 = 16
+    while cap < expected * 2 {
+        cap *= 2
+    }
+    KeyIndex {
+        slots: Vec.filled(cap, 0u32),
+        mask: cap - 1,
+        hashes: Vec.new(),
+        ints: Vec.new(),
+        reps: Vec.new(),
+        kind: kind,
+        null_group: NO_GROUP,
+    }
+}
+
+/// Double the slot table and reinsert every group from its stored hash.
+@cold
+priv fn grow(mut ix: KeyIndex) {
+    let cap: u64 = (ix.mask + 1) * 2
+    let mask: u64 = cap - 1
+    let slots: Vec<u32> = Vec.filled(cap, 0u32)
+    for g in 0..ix.hashes.len() {
+        if g.to_u32() == ix.null_group {
+            continue
+        }
+        let s: u64 = ix.hashes[g] & mask
+        while slots[s] != 0u32 {
+            s = (s + 1) & mask
+        }
+        slots[s] = g.to_u32() + 1u32
+    }
+    ix.slots = move slots
+    ix.mask = mask
+}
+
+priv fn add_group(mut ix: KeyIndex, h: u64, k: i64, row: u64) -> u32 {
+    let g: u32 = ix.reps.len().to_u32()
+    ix.hashes.push(h)
+    ix.ints.push(k)
+    ix.reps.push(row)
+    g
+}
+
+/// The null group, created on first use.
+priv fn null_gid(mut ix: KeyIndex, row: u64) -> u32 {
+    if ix.null_group == NO_GROUP {
+        ix.null_group = add_group(mut ix, 0, 0, row)
+    }
+    ix.null_group
+}
+
+/// Result of [[KeyIndex.build]]: the index plus each row's group id.
+pub struct Grouping {
+    pub index: KeyIndex,
+    pub gids: Vec<u32>,
+}
+
+/// Intern every row of `key` (`Int64`, `Timestamp`, or `Utf8`). With `null_group`, null keys
+/// share one group; otherwise they get `NO_GROUP`. Group ids follow first appearance.
+pub fn KeyIndex.build(key: Column, null_group: bool) -> Grouping fails { BtsError } {
+    let kind = key_kind(key)?
+    let n: u64 = key.len()
+    let ix = new_index(kind, 1024)
+    let gids: Vec<u32> = Vec.with_capacity(n)
+    match key.data {
+        .Int64 { v } => intern_ints(mut ix, v, key.validity, null_group, mut gids),
+        .Timestamp { v, .. } => intern_ints(mut ix, v, key.validity, null_group, mut gids),
+        .Utf8 { s } => intern_strs(mut ix, s, key.validity, null_group, mut gids),
+        .Float64 { .. } => {},
+    }
+    Grouping { index: move ix, gids: move gids }
+}
+
+priv fn intern_ints(mut ix: KeyIndex, v: [i64], validity: Option<NullBitmap>, null_group: bool, mut gids: Vec<u32>) {
+    let n: u64 = v.len()
+    let has_nulls: bool = validity.is_some()
+    for i in 0..n {
+        if has_nulls && validity is .Some(bm) && bm.is_null(i) {
+            gids.push(if null_group { null_gid(mut ix, i) } else { NO_GROUP })
+            continue
+        }
+        let k: i64 = v[i]
+        let h: u64 = hash_u64(k.to_u64())
+        let s: u64 = h & ix.mask
+        let g: u32 = loop {
+            let e: u32 = ix.slots[s]
+            if e == 0u32 {
+                let ng = add_group(mut ix, h, k, i)
+                ix.slots[s] = ng + 1u32
+                if ix.reps.len() * 2 > ix.mask {
+                    grow(mut ix)
+                }
+                break ng
+            }
+            if ix.ints[(e - 1u32).to_u64()] == k {
+                break e - 1u32
+            }
+            s = (s + 1) & ix.mask
+        }
+        gids.push(g)
+    }
+}
+
+priv fn intern_strs(mut ix: KeyIndex, sc: StringCol, validity: Option<NullBitmap>, null_group: bool, mut gids: Vec<u32>) {
+    let n: u64 = sc.len()
+    let has_nulls: bool = validity.is_some()
+    for i in 0..n {
+        if has_nulls && validity is .Some(bm) && bm.is_null(i) {
+            gids.push(if null_group { null_gid(mut ix, i) } else { NO_GROUP })
+            continue
+        }
+        let k: [u8] = sc.bytes[sc.offsets[i]..sc.offsets[i + 1]]
+        let h: u64 = hash_bytes(k)
+        let s: u64 = h & ix.mask
+        let g: u32 = loop {
+            let e: u32 = ix.slots[s]
+            if e == 0u32 {
+                let ng = add_group(mut ix, h, 0, i)
+                ix.slots[s] = ng + 1u32
+                if ix.reps.len() * 2 > ix.mask {
+                    grow(mut ix)
+                }
+                break ng
+            }
+            let g0: u64 = (e - 1u32).to_u64()
+            if ix.hashes[g0] == h {
+                let r: u64 = ix.reps[g0]
+                if std.slice.eq(sc.bytes[sc.offsets[r]..sc.offsets[r + 1]], k) {
+                    break e - 1u32
+                }
+            }
+            s = (s + 1) & ix.mask
+        }
+        gids.push(g)
+    }
+}
+
+/// Group id of every row of `probe` in an index built from `build`; `NO_GROUP` for null keys
+/// and keys the index does not hold. Fails when the key kinds differ.
+pub fn KeyIndex.probe(ix: KeyIndex, build: Column, probe: Column) -> Vec<u32> fails { BtsError } {
+    let kind = key_kind(probe)?
+    if kind != ix.kind {
+        // A side without rows (e.g. a header-only CSV, typed str) matches nothing either way.
+        if probe.len() == 0 || build.len() == 0 {
+            return Vec.filled(probe.len(), NO_GROUP)
+        }
+        fail BtsError.Invalid { msg: "key columns differ in type: '${build.name}' is ${build.col_type().label()}, '${probe.name}' is ${probe.col_type().label()}" }
+    }
+    let n: u64 = probe.len()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    match probe.data {
+        .Int64 { v } => probe_ints(ix, v, probe.validity, mut out),
+        .Timestamp { v, .. } => probe_ints(ix, v, probe.validity, mut out),
+        .Utf8 { s } => {
+            if build.data is .Utf8 { s: bs } {
+                probe_strs(ix, bs, s, probe.validity, mut out)
+            }
+        },
+        .Float64 { .. } => {},
+    }
+    out
+}
+
+priv fn probe_ints(ix: KeyIndex, v: [i64], validity: Option<NullBitmap>, mut out: Vec<u32>) {
+    let has_nulls: bool = validity.is_some()
+    for i in 0..v.len() {
+        if has_nulls && validity is .Some(bm) && bm.is_null(i) {
+            out.push(NO_GROUP)
+            continue
+        }
+        let k: i64 = v[i]
+        let s: u64 = hash_u64(k.to_u64()) & ix.mask
+        let g: u32 = loop {
+            let e: u32 = ix.slots[s]
+            if e == 0u32 {
+                break NO_GROUP
+            }
+            if ix.ints[(e - 1u32).to_u64()] == k {
+                break e - 1u32
+            }
+            s = (s + 1) & ix.mask
+        }
+        out.push(g)
+    }
+}
+
+priv fn probe_strs(ix: KeyIndex, bs: StringCol, ps: StringCol, validity: Option<NullBitmap>, mut out: Vec<u32>) {
+    let has_nulls: bool = validity.is_some()
+    for i in 0..ps.len() {
+        if has_nulls && validity is .Some(bm) && bm.is_null(i) {
+            out.push(NO_GROUP)
+            continue
+        }
+        let k: [u8] = ps.bytes[ps.offsets[i]..ps.offsets[i + 1]]
+        let h: u64 = hash_bytes(k)
+        let s: u64 = h & ix.mask
+        let g: u32 = loop {
+            let e: u32 = ix.slots[s]
+            if e == 0u32 {
+                break NO_GROUP
+            }
+            let g0: u64 = (e - 1u32).to_u64()
+            if ix.hashes[g0] == h {
+                let r: u64 = ix.reps[g0]
+                if std.slice.eq(bs.bytes[bs.offsets[r]..bs.offsets[r + 1]], k) {
+                    break e - 1u32
+                }
+            }
+            s = (s + 1) & ix.mask
+        }
+        out.push(g)
+    }
+}
+
+/// Group ids ordered by key (integers ascending, strings bytewise), the null group last.
+pub fn KeyIndex.sorted_groups(ix: KeyIndex, build: Column) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(ix.len())
+    match build.data {
+        .Utf8 { s } => {
+            for g in 0..ix.len() {
+                if g.to_u32() != ix.null_group {
+                    order.push(g.to_u32())
+                }
+            }
+            let reps = ix.reps
+            order.sort_by { a, b => std.slice.cmp(s.get(reps[a.to_u64()]), s.get(reps[b.to_u64()])) }
+        },
+        .Int64 { .. } | .Timestamp { .. } | .Float64 { .. } => {
+            // O(groups) radix argsort; distinct keys, so stability is moot.
+            for g in sort_permutation(ix.ints, .None) {
+                if g.to_u32() != ix.null_group {
+                    order.push(g.to_u32())
+                }
+            }
+        },
+    }
+    if ix.null_group != NO_GROUP {
+        order.push(ix.null_group)
+    }
+    order
+}
+
+/// Rank of every group in [[KeyIndex.sorted_groups]] order (`rank[gid]`).
+pub fn group_ranks(order: [u32]) -> Vec<u32> {
+    let ranks: Vec<u32> = Vec.filled(order.len(), 0u32)
+    for r in 0..order.len() {
+        ranks[order[r].to_u64()] = r.to_u32()
+    }
+    ranks
+}
+
+/// One key per listed group (null for the null group), typed and named like `build`.
+pub fn KeyIndex.key_column(ix: KeyIndex, build: Column, groups: [u32], name: str) -> Column {
+    let rows: Vec<i64> = Vec.with_capacity(groups.len())
+    for g in groups {
+        rows.push(if g == ix.null_group { -1 } else { ix.reps[g.to_u64()].to_i64() })
+    }
+    let c = build.take_or_null(rows)
+    Column { name: name.clone(), ..c }
+}
+
+/// Text of the key of group `g` (for messages): the value, or `null`.
+pub fn KeyIndex.describe(ix: KeyIndex, build: Column, g: u32) -> str {
+    if g == ix.null_group || g == NO_GROUP {
+        return "null"
+    }
+    let out = std.bytes.Bytes.new()
+    push_cell_text(mut out, build, ix.reps[g.to_u64()])
+    out.into_str_lossy()
+}

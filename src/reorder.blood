@@ -1,0 +1,252 @@
+/// Row reordering shared by the time-series kernels: sortedness checks (global and per key), a
+/// stable O(N) radix argsort on `i64` timestamps, and row gathers (`Column.take`,
+/// `Column.take_or_null`, `Table.take`).
+namespace bts
+
+/// The `i64` values and validity of a timestamp column (`Timestamp` or `Int64`).
+pub fn time_values(c: Column) -> view Vec<i64> from { c } fails { BtsError } {
+    match c.data {
+        .Timestamp { v, .. } => v,
+        .Int64 { v } => v,
+        .Float64 { .. } | .Utf8 { .. } => fail BtsError.Unsupported { msg: "time column '${c.name}' is ${c.col_type().label()}; it must be a timestamp or i64 (for CSV, timestamp columns are parsed automatically)" },
+    }
+}
+
+/// First row whose non-null value is smaller than the previous non-null value, or `.None`
+/// when the non-null values never decrease.
+pub fn first_unsorted(v: [i64], validity: Option<NullBitmap>) -> Option<u64> {
+    let n: u64 = v.len()
+    match validity {
+        .None => {
+            for i in 1..n {
+                if v[i] < v[i - 1] {
+                    return .Some(i)
+                }
+            }
+        },
+        .Some(bm) => {
+            let have: bool = false
+            let prev: i64 = 0
+            for i in 0..n {
+                if bm.is_valid(i) {
+                    if have && v[i] < prev {
+                        return .Some(i)
+                    }
+                    prev = v[i]
+                    have = true
+                }
+            }
+        },
+    }
+    .None
+}
+
+/// First row whose non-null value is smaller than the previous non-null value of the same
+/// group (`gids[i]`, `NO_GROUP` rows skipped), or `.None`.
+pub fn first_unsorted_in_groups(v: [i64], validity: Option<NullBitmap>, gids: [u32], groups: u64) -> Option<u64> {
+    let last: Vec<i64> = Vec.filled(groups, std.i64.MIN)
+    let has_nulls: bool = validity.is_some()
+    for i in 0..v.len() {
+        let g: u32 = gids[i]
+        if g == NO_GROUP {
+            continue
+        }
+        if has_nulls && validity is .Some(bm) && bm.is_null(i) {
+            continue
+        }
+        let gi: u64 = g.to_u64()
+        if v[i] < last[gi] {
+            return .Some(i)
+        }
+        last[gi] = v[i]
+    }
+    .None
+}
+
+/// The previous non-null row before `row` in the same group (any group when `gids` is empty).
+priv fn previous_row(validity: Option<NullBitmap>, gids: [u32], row: u64) -> u64 {
+    let k: u64 = row
+    while k > 0 {
+        k -= 1
+        let valid: bool = match validity {
+            .Some(bm) => bm.is_valid(k),
+            .None => true,
+        }
+        if valid && (gids.len() == 0 || gids[k] == gids[row]) {
+            return k
+        }
+    }
+    0
+}
+
+/// The error for unsorted input: names the side, the column, the offending row and its
+/// predecessor (and the key, for per-key checks), and how to fix it.
+pub fn unsorted_error(side: str, c: Column, row: u64, gids: [u32], key_text: str) -> BtsError {
+    let prev: u64 = previous_row(c.validity, gids, row)
+    let cur_txt = std.bytes.Bytes.new()
+    push_cell_text(mut cur_txt, c, row)
+    let prev_txt = std.bytes.Bytes.new()
+    push_cell_text(mut prev_txt, c, prev)
+    let scope: str = if gids.len() == 0 { "" } else { " within key $key_text" }
+    BtsError.Unsorted {
+        msg: "$side input is not sorted by '${c.name}'$scope: row $row (${cur_txt.into_str_lossy()}) comes after row $prev (${prev_txt.into_str_lossy()}) (rows are 0-based); pass --sort to sort it first",
+    }
+}
+
+/// Stable ascending argsort of `v`: non-null rows by value (ties keep input order), then null
+/// rows in input order. LSD radix sort over 8-bit digits, skipping digits every key shares.
+pub fn sort_permutation(v: [i64], validity: Option<NullBitmap>) -> Vec<u64> {
+    let n: u64 = v.len()
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    let idx: Vec<u64> = Vec.with_capacity(n)
+    let nulls: Vec<u64> = Vec.new()
+    for i in 0..n {
+        let valid: bool = match validity {
+            .Some(bm) => bm.is_valid(i),
+            .None => true,
+        }
+        if valid {
+            keys.push(v[i].to_u64() ^ 0x8000000000000000u64)
+            idx.push(i)
+        } else {
+            nulls.push(i)
+        }
+    }
+    let m: u64 = keys.len()
+    let counts: Vec<u64> = Vec.filled(8 * 256, 0u64)
+    for k in keys {
+        for d in 0u64..8 {
+            let b: u64 = (k >> (d * 8)) & 255
+            counts[d * 256 + b] += 1
+        }
+    }
+    let keys2: Vec<u64> = Vec.filled(m, 0u64)
+    let idx2: Vec<u64> = Vec.filled(m, 0u64)
+    let pos: Vec<u64> = Vec.filled(256, 0u64)
+    for d in 0u64..8 {
+        let base: u64 = d * 256
+        let trivial: bool = false
+        for b in 0u64..256 {
+            if counts[base + b] == m {
+                trivial = true
+            }
+        }
+        if trivial {
+            continue
+        }
+        let acc: u64 = 0
+        for b in 0u64..256 {
+            pos[b] = acc
+            acc += counts[base + b]
+        }
+        let sh: u64 = d * 8
+        for i in 0..m {
+            let k: u64 = keys[i]
+            let b: u64 = (k >> sh) & 255
+            let p: u64 = pos[b]
+            keys2[p] = k
+            idx2[p] = idx[i]
+            pos[b] = p + 1
+        }
+        std.mem.swap(mut keys, mut keys2)
+        std.mem.swap(mut idx, mut idx2)
+    }
+    for i in nulls {
+        idx.push(i)
+    }
+    idx
+}
+
+/// Whether `perm` is the identity permutation.
+pub fn is_identity(perm: [u64]) -> bool {
+    for i in 0..perm.len() {
+        if perm[i] != i {
+            return false
+        }
+    }
+    true
+}
+
+/// Rows `rows` (each `< c.len()`) of `c`, in that order.
+pub fn Column.take(c: Column, rows: [u64]) -> Column {
+    let k: u64 = rows.len()
+    let data: ColumnData = match c.data {
+        .Int64 { v } => .Int64 { v: [v[r] for r in rows] },
+        .Float64 { v } => .Float64 { v: [v[r] for r in rows] },
+        .Timestamp { v, unit } => .Timestamp { v: [v[r] for r in rows], unit: unit },
+        .Utf8 { s } => {
+            let total: u64 = 0
+            for r in rows {
+                total += s.offsets[r + 1] - s.offsets[r]
+            }
+            let out = StringCol.with_capacity(k, total)
+            for r in rows {
+                out.push(s.get(r))
+            }
+            .Utf8 { s: move out }
+        },
+    }
+    let validity: Option<NullBitmap> = match c.validity {
+        .Some(bm) => {
+            let vb = ValidityBuilder.new(k)
+            for r in rows {
+                vb.push(bm.is_valid(r))
+            }
+            vb.finish()
+        },
+        .None => .None,
+    }
+    Column { name: c.name.clone(), data: move data, validity: move validity }
+}
+
+/// Rows `rows` of `c`, where a negative entry yields a null row.
+pub fn Column.take_or_null(c: Column, rows: [i64]) -> Column {
+    let k: u64 = rows.len()
+    let vb = ValidityBuilder.new(k)
+    let has_nulls: bool = c.validity.is_some()
+    for r in rows {
+        let ok: bool = if r < 0 {
+            false
+        } else if has_nulls && c.validity is .Some(bm) {
+            bm.is_valid(r.to_u64())
+        } else {
+            true
+        }
+        vb.push(ok)
+    }
+    let data: ColumnData = match c.data {
+        .Int64 { v } => .Int64 { v: [if r < 0 { 0 } else { v[r.to_u64()] } for r in rows] },
+        .Float64 { v } => .Float64 { v: [if r < 0 { 0.0 } else { v[r.to_u64()] } for r in rows] },
+        .Timestamp { v, unit } => .Timestamp { v: [if r < 0 { 0 } else { v[r.to_u64()] } for r in rows], unit: unit },
+        .Utf8 { s } => {
+            let out = StringCol.with_capacity(k, 0)
+            for r in rows {
+                if r < 0 {
+                    out.push_empty()
+                } else {
+                    out.push(s.get(r.to_u64()))
+                }
+            }
+            .Utf8 { s: move out }
+        },
+    }
+    Column { name: c.name.clone(), data: move data, validity: vb.finish() }
+}
+
+/// Rows `rows` of every column of `t`, in that order.
+pub fn Table.take(t: Table, rows: [u64]) -> Table {
+    Table { columns: [c.take(rows) for c in t.columns] }
+}
+
+/// Sort `t` stably by its time column `ts_col` (nulls last); returns `t` unchanged when it is
+/// already in order.
+pub fn Table.sorted_by_time(move t: Table, ts_col: str) -> Table fails { BtsError } {
+    let perm: Vec<u64> = {
+        let c = t.col(ts_col)?
+        sort_permutation(time_values(c)?.view_of(), c.validity)
+    }
+    if is_identity(perm) {
+        return t
+    }
+    t.take(perm)
+}
