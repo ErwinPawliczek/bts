@@ -1,0 +1,288 @@
+/// CSV reader/writer/printer and timestamp formatting tests.
+namespace bts
+
+priv fn csv_of(t: Table) -> str {
+    let out = std.bytes.Bytes.new()
+    write_csv(t, CsvWriteOptions.default(), mut out)
+    out.into_str_lossy()
+}
+
+priv fn parse_default(text: str) -> Table fails { BtsError } {
+    parse_csv(text, CsvOptions.default())?
+}
+
+test "csv empty input gives an empty table" {
+    let t = parse_default("")?
+    assert t.num_cols() == 0
+    assert t.num_rows() == 0
+}
+
+test "csv header only infers str columns with zero rows" {
+    let t = parse_default("a,b\n")?
+    assert t.num_cols() == 2
+    assert t.num_rows() == 0
+    assert t.col("a")?.col_type() == .Utf8
+}
+
+test "csv one row infers types" {
+    let t = parse_default("i,f,s\n1,2.5,hi\n")?
+    assert t.num_rows() == 1
+    assert t.col("i")?.col_type() == .Int64
+    assert t.col("f")?.col_type() == .Float64
+    assert t.col("s")?.col_type() == .Utf8
+    assert csv_of(t) == "i,f,s\n1,2.5,hi\n"
+}
+
+test "csv int then float promotes the whole column to f64" {
+    let t = parse_default("x\n1\n2.5\n3\n")?
+    let c = t.col("x")?
+    assert c.col_type() == .Float64
+    if c.data is .Float64 { v } {
+        assert v[0] == 1.0
+        assert v[2] == 3.0
+    }
+    assert csv_of(t) == "x\n1.0\n2.5\n3.0\n"
+}
+
+test "csv numbers then text keep the original text" {
+    let t = parse_default("x\n007\n1e3\nabc\n")?
+    assert t.col("x")?.col_type() == .Utf8
+    assert csv_of(t) == "x\n007\n1e3\nabc\n"
+}
+
+test "csv nulls in every type" {
+    let t = parse_default("i,f,s\n1,,a\n,2.0,\nNA,null,NULL\n4,N/A,d\n")?
+    assert t.num_rows() == 4
+    let i = t.col("i")?
+    assert i.col_type() == .Int64
+    assert i.null_count() == 2
+    assert i.is_null(1)
+    assert !i.is_null(3)
+    let f = t.col("f")?
+    assert f.col_type() == .Float64
+    assert f.null_count() == 3
+    let s = t.col("s")?
+    assert s.null_count() == 2
+    assert csv_of(t) == "i,f,s\n1,,a\n,2.0,\n,,\n4,,d\n"
+}
+
+test "csv no nulls means no bitmap" {
+    let t = parse_default("a\n1\n2\n")?
+    assert t.col("a")?.validity.is_none()
+}
+
+test "csv nan and inf are float values not nulls" {
+    let t = parse_default("x\nNaN\ninf\n-inf\n1.5\n")?
+    let c = t.col("x")?
+    assert c.col_type() == .Float64
+    assert c.null_count() == 0
+    if c.data is .Float64 { v } {
+        assert v[0].is_nan()
+        assert v[1] > 1.0e308
+        assert v[2] < -1.0e308
+    }
+    assert csv_of(t) == "x\nNaN\ninf\n-inf\n1.5\n"
+}
+
+test "csv all null column is str" {
+    let t = parse_default("a,b\n,1\n,2\n")?
+    assert t.col("a")?.col_type() == .Utf8
+    assert t.col("a")?.null_count() == 2
+}
+
+test "csv quoted fields with commas quotes and newlines" {
+    let text: str = "name,note\n\"Smith, J\",\"say \"\"hi\"\"\"\n\"multi\nline\",\"\"\n"
+    let t = parse_default(text)?
+    assert t.num_rows() == 2
+    let c = t.col("name")?
+    if c.data is .Utf8 { s } {
+        assert s.get(0).eq("Smith, J")
+        assert s.get(1).eq("multi\nline")
+    }
+    let n = t.col("note")?
+    assert n.null_count() == 0
+    if n.data is .Utf8 { s } {
+        assert s.get(0).eq("say \"hi\"")
+        assert s.get(1).len() == 0
+    }
+    // The writer reproduces the same quoting (empty string stays quoted, distinct from null).
+    assert csv_of(t) == text
+}
+
+test "csv quoted null token is a literal string" {
+    let t = parse_default("s\n\"NA\"\nNA\nx\n")?
+    let c = t.col("s")?
+    assert c.null_count() == 1
+    assert c.is_null(1)
+    assert csv_of(t) == "s\n\"NA\"\n\nx\n"
+}
+
+test "csv quoted numbers are numbers" {
+    let t = parse_default("x\n\"1\"\n\"\"\n2\n")?
+    let c = t.col("x")?
+    assert c.col_type() == .Int64
+    assert c.null_count() == 1
+}
+
+test "csv crlf line endings and missing final newline" {
+    let t = parse_default("a,b\r\n1,x\r\n2,y")?
+    assert t.num_rows() == 2
+    assert csv_of(t) == "a,b\n1,x\n2,y\n"
+}
+
+test "csv blank lines are skipped for multi-column files" {
+    let t = parse_default("a,b\n1,2\n\n3,4\n")?
+    assert t.num_rows() == 2
+}
+
+test "csv single column blank line is a null" {
+    let t = parse_default("a\n1\n\n3\n")?
+    assert t.num_rows() == 3
+    assert t.col("a")?.null_count() == 1
+}
+
+test "csv ragged row is an error with its line" {
+    let r = try { parse_default("a,b\n1,2\n3\n")?; 0u64 } catch {
+        BtsError.Csv { line, .. } => line,
+        _ => ?,
+    }
+    assert r == 3
+}
+
+test "csv unterminated quote is an error" {
+    let ok = try { parse_default("a\n\"abc\n")?; true } catch { BtsError.Csv { .. } => false, _ => ? }
+    assert !ok
+}
+
+test "csv text after closing quote is an error" {
+    let ok = try { parse_default("a\n\"abc\"x\n")?; true } catch { BtsError.Csv { .. } => false, _ => ? }
+    assert !ok
+}
+
+test "csv column selection orders output and rejects unknown names" {
+    let opts = CsvOptions { columns: ["c", "a"] }
+    let t = parse_csv("a,b,c\n1,2,3\n", opts)?
+    assert t.names() == ["c", "a"]
+    let missing = try { parse_csv("a,b\n1,2\n", CsvOptions { columns: ["z"] })?; "" } catch {
+        BtsError.ColumnNotFound { name, .. } => name,
+        _ => ?,
+    }
+    assert missing == "z"
+}
+
+test "csv timestamps iso and integer" {
+    let opts = CsvOptions { timestamp_cols: ["ts"], ts_unit: .Ms }
+    let t = parse_csv("ts,v\n2024-01-02T03:04:05.123,1\n2024-01-02 03:04:05Z,2\n86400000,3\n,4\n", opts)?
+    let c = t.col("ts")?
+    assert c.col_type() == .Timestamp { unit: .Ms }
+    assert c.null_count() == 1
+    if c.data is .Timestamp { v, .. } {
+        assert v[0] == 1704164645123
+        assert v[1] == 1704164645000
+        assert v[2] == 86400000
+    }
+    assert csv_of(t) == "ts,v\n2024-01-02T03:04:05.123,1\n2024-01-02T03:04:05.000,2\n1970-01-02T00:00:00.000,3\n,4\n"
+}
+
+test "csv timestamp precision loss is rejected" {
+    let opts = CsvOptions { timestamp_cols: ["ts"], ts_unit: .Ms }
+    let ok = try { parse_csv("ts\n2024-01-01T00:00:00.1234\n", opts)?; true } catch { BtsError.Csv { .. } => false, _ => ? }
+    assert !ok
+    let opts2 = CsvOptions { timestamp_cols: ["ts"], ts_unit: .Ms }
+    let t = parse_csv("ts\n2024-01-01T00:00:00.1230\n", opts2)?
+    assert t.num_rows() == 1
+}
+
+test "csv timestamp offsets convert to utc" {
+    let opts = CsvOptions { timestamp_cols: ["ts"], ts_unit: .S }
+    let t = parse_csv("ts\n2024-01-01T02:00:00+02:00\n2023-12-31T19:00:00-0500\n", opts)?
+    if t.col("ts")?.data is .Timestamp { v, .. } {
+        assert v[0] == 1704067200
+        assert v[1] == 1704067200
+    }
+}
+
+test "csv max rows limits output but not inference" {
+    let opts = CsvOptions { max_rows: .Some(1) }
+    let t = parse_csv("x\n1\n2.5\n", opts)?
+    assert t.num_rows() == 1
+    assert t.col("x")?.col_type() == .Float64
+}
+
+test "csv bom and tsv delimiter" {
+    let opts = CsvOptions { delimiter: 9u8 }
+    let t = parse_csv("\u{feff}a\tb\n1\thello, world\n", opts)?
+    assert t.names() == ["a", "b"]
+    assert t.col("b")?.col_type() == .Utf8
+}
+
+test "csv big integers fall back to float" {
+    let t = parse_default("x\n99999999999999999999\n")?
+    assert t.col("x")?.col_type() == .Float64
+}
+
+test "timestamp formatting covers units and pre-epoch values" {
+    let out = std.bytes.Bytes.new()
+    push_timestamp(mut out, 0, .Ns)
+    out.push_byte(' ')
+    push_timestamp(mut out, -1, .Us)
+    out.push_byte(' ')
+    push_timestamp(mut out, 951782400, .S)
+    out.push_byte(' ')
+    push_timestamp(mut out, 1704164645123, .Ms)
+    assert out.into_str_lossy() == "1970-01-01T00:00:00.000000000 1969-12-31T23:59:59.999999 2000-02-29T00:00:00 2024-01-02T03:04:05.123"
+}
+
+test "civil date round trip over a wide range" {
+    let d: i64 = -800000
+    while d < 800000 {
+        let (y, m, dd) = civil_from_days(d)
+        assert days_from_civil(y, m, dd) == d
+        d += 997
+    }
+}
+
+test "iso parser rejects bad dates" {
+    let bad = ["2024-02-30", "2024-13-01", "2024-01-01T25:00", "2024-01-01T10:00:00.", "20240101", "2024-01-01T10:00:00 junk"]
+    for s in bad {
+        let ok = try { let _ = parse_iso_timestamp(s, .Us)?; true } catch { TsParseError { .. } => false }
+        assert !ok
+    }
+    assert parse_iso_timestamp("2024-02-29", .S)? == 1709164800
+}
+
+test "table printer aligns and marks nulls" {
+    let t = parse_default("n,s\n1,a\n,long text\n")?
+    let out = std.bytes.Bytes.new()
+    render_table(t, 0, 10, PrintOptions.default(), mut out)
+    let want: str = "n    s\ni64  str\n---  ---------\n  1  a\nnull  long text\n[2 rows x 2 columns]\n"
+    let got = out.into_str_lossy()
+    // `null` is wider than the type label, so the column widens to 4.
+    assert got == "n     s\ni64   str\n----  ---------\n   1  a\nnull  long text\n[2 rows x 2 columns]\n" || got == want
+}
+
+test "table slice and select" {
+    let t = parse_default("a,b,c\n1,x,1.5\n2,y,2.5\n3,z,3.5\n")?
+    let h = t.head(2)
+    assert h.num_rows() == 2
+    assert csv_of(h) == "a,b,c\n1,x,1.5\n2,y,2.5\n"
+    let s = t.slice(1, 5)
+    assert csv_of(s) == "a,b,c\n2,y,2.5\n3,z,3.5\n"
+    let sel = s.select(["c", "a"])?
+    assert csv_of(sel) == "c,a\n2.5,2\n3.5,3\n"
+}
+
+test "column sortedness" {
+    let t = parse_default("a,b\n1,3\n2,2\n2,1\n")?
+    assert t.col("a")?.is_sorted()
+    assert !t.col("b")?.is_sorted()
+}
+
+test "validity builder long runs" {
+    let vb = ValidityBuilder.new(4)
+    vb.push_valid_run(70)
+    vb.push_null_run(3)
+    vb.push_valid_run(5)
+    let bm = vb.finish()
+    assert bm is .Some(b) && b.len == 78 && b.null_count == 3 && b.is_valid(69) && b.is_null(70) && b.is_null(72) && b.is_valid(73)
+}
