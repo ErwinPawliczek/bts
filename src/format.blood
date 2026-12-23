@@ -77,36 +77,211 @@ priv fn push_padded(mut out: std.bytes.Bytes, v: i64, width: u64) {
     }
 }
 
+priv const DIGITS2: [u8; 200] = [
+    48u8, 48u8, 48u8, 49u8, 48u8, 50u8, 48u8, 51u8, 48u8, 52u8, 48u8, 53u8, 48u8, 54u8, 48u8, 55u8, 48u8, 56u8, 48u8, 57u8,
+    49u8, 48u8, 49u8, 49u8, 49u8, 50u8, 49u8, 51u8, 49u8, 52u8, 49u8, 53u8, 49u8, 54u8, 49u8, 55u8, 49u8, 56u8, 49u8, 57u8,
+    50u8, 48u8, 50u8, 49u8, 50u8, 50u8, 50u8, 51u8, 50u8, 52u8, 50u8, 53u8, 50u8, 54u8, 50u8, 55u8, 50u8, 56u8, 50u8, 57u8,
+    51u8, 48u8, 51u8, 49u8, 51u8, 50u8, 51u8, 51u8, 51u8, 52u8, 51u8, 53u8, 51u8, 54u8, 51u8, 55u8, 51u8, 56u8, 51u8, 57u8,
+    52u8, 48u8, 52u8, 49u8, 52u8, 50u8, 52u8, 51u8, 52u8, 52u8, 52u8, 53u8, 52u8, 54u8, 52u8, 55u8, 52u8, 56u8, 52u8, 57u8,
+    53u8, 48u8, 53u8, 49u8, 53u8, 50u8, 53u8, 51u8, 53u8, 52u8, 53u8, 53u8, 53u8, 54u8, 53u8, 55u8, 53u8, 56u8, 53u8, 57u8,
+    54u8, 48u8, 54u8, 49u8, 54u8, 50u8, 54u8, 51u8, 54u8, 52u8, 54u8, 53u8, 54u8, 54u8, 54u8, 55u8, 54u8, 56u8, 54u8, 57u8,
+    55u8, 48u8, 55u8, 49u8, 55u8, 50u8, 55u8, 51u8, 55u8, 52u8, 55u8, 53u8, 55u8, 54u8, 55u8, 55u8, 55u8, 56u8, 55u8, 57u8,
+    56u8, 48u8, 56u8, 49u8, 56u8, 50u8, 56u8, 51u8, 56u8, 52u8, 56u8, 53u8, 56u8, 54u8, 56u8, 55u8, 56u8, 56u8, 56u8, 57u8,
+    57u8, 48u8, 57u8, 49u8, 57u8, 50u8, 57u8, 51u8, 57u8, 52u8, 57u8, 53u8, 57u8, 54u8, 57u8, 55u8, 57u8, 56u8, 57u8, 57u8,
+]
+
+/// Per-worker cache for ISO-8601 timestamp formatting: caches the formatted date (`YYYY-MM-DDT`)
+/// and whole-second prefix (`YYYY-MM-DDTHH:MM:SS`) so adjacent rows in the same day or second
+/// skip civil-date math and digit conversion.
+pub struct TsCache {
+    priv has_day: bool,
+    priv days: i64,
+    priv day_buf: [u8; 24],
+    priv day_len: u64,
+    priv has_sec: bool,
+    priv secs: i64,
+    priv sec_buf: [u8; 32],
+    priv sec_len: u64,
+}
+
+/// Empty timestamp formatting cache.
+pub fn TsCache.new() -> TsCache {
+    TsCache {
+        has_day: false,
+        days: 0,
+        day_buf: [0u8; 24],
+        day_len: 0,
+        has_sec: false,
+        secs: 0,
+        sec_buf: [0u8; 32],
+        sec_len: 0,
+    }
+}
+
+@inline
+priv fn write_2d_to(mut buf: [u8; 32], pos: u64, v: u64) -> u64 {
+    let idx: u64 = v * 2
+    buf[pos] = DIGITS2[idx]
+    buf[pos + 1] = DIGITS2[idx + 1]
+    pos + 2
+}
+
+@inline
+priv fn push_frac_fast(mut out: std.bytes.Bytes, frac: i64, fd: u64) {
+    let x: u64 = frac.to_u64()
+    if fd == 6 {
+        let hi: u64 = x / 10000
+        let rem: u64 = x - hi * 10000
+        let mid: u64 = rem / 100
+        let lo: u64 = rem - mid * 100
+        let b: [u8; 7] = [
+            '.',
+            DIGITS2[hi * 2], DIGITS2[hi * 2 + 1],
+            DIGITS2[mid * 2], DIGITS2[mid * 2 + 1],
+            DIGITS2[lo * 2], DIGITS2[lo * 2 + 1],
+        ]
+        out.push_bytes(b)
+        return
+    }
+    if fd == 3 {
+        let d0: u64 = x / 100
+        let lo: u64 = x - d0 * 100
+        let b: [u8; 4] = [
+            '.',
+            (48u64 + d0).to_u8(),
+            DIGITS2[lo * 2], DIGITS2[lo * 2 + 1],
+        ]
+        out.push_bytes(b)
+        return
+    }
+    if fd == 9 {
+        let d0: u64 = x / 100_000_000
+        let r0: u64 = x - d0 * 100_000_000
+        let g1: u64 = r0 / 1_000_000
+        let r1: u64 = r0 - g1 * 1_000_000
+        let g2: u64 = r1 / 10_000
+        let r2: u64 = r1 - g2 * 10_000
+        let g3: u64 = r2 / 100
+        let g4: u64 = r2 - g3 * 100
+        let b: [u8; 10] = [
+            '.',
+            (48u64 + d0).to_u8(),
+            DIGITS2[g1 * 2], DIGITS2[g1 * 2 + 1],
+            DIGITS2[g2 * 2], DIGITS2[g2 * 2 + 1],
+            DIGITS2[g3 * 2], DIGITS2[g3 * 2 + 1],
+            DIGITS2[g4 * 2], DIGITS2[g4 * 2 + 1],
+        ]
+        out.push_bytes(b)
+        return
+    }
+    out.push_byte('.')
+    push_padded(mut out, frac, fd)
+}
+
+priv fn fill_day_buf(days: i64, mut cache: TsCache) {
+    let (y, m, d) = civil_from_days(days)
+    let p: u64 = 0
+    if y >= 0 && y <= 9999 {
+        let yu: u64 = y.to_u64()
+        let hi: u64 = yu / 100
+        let lo: u64 = yu - hi * 100
+        cache.day_buf[0] = DIGITS2[hi * 2]
+        cache.day_buf[1] = DIGITS2[hi * 2 + 1]
+        cache.day_buf[2] = DIGITS2[lo * 2]
+        cache.day_buf[3] = DIGITS2[lo * 2 + 1]
+        p = 4
+    } else {
+        let ay: u64 = if y < 0 {
+            cache.day_buf[0] = '-'
+            p = 1
+            (0 - y).to_u64()
+        } else {
+            y.to_u64()
+        }
+        let digits: [u8; 20] = [0u8; 20]
+        let n: u64 = 0
+        let x: u64 = ay
+        loop {
+            digits[n] = (48u64 + x % 10).to_u8()
+            n += 1
+            x /= 10
+            if x == 0 {
+                break
+            }
+        }
+        while n < 4 {
+            digits[n] = '0'
+            n += 1
+        }
+        while n > 0 {
+            n -= 1
+            cache.day_buf[p] = digits[n]
+            p += 1
+        }
+    }
+    let mu: u64 = m.to_u64()
+    let du: u64 = d.to_u64()
+    cache.day_buf[p] = '-'
+    cache.day_buf[p + 1] = DIGITS2[mu * 2]
+    cache.day_buf[p + 2] = DIGITS2[mu * 2 + 1]
+    cache.day_buf[p + 3] = '-'
+    cache.day_buf[p + 4] = DIGITS2[du * 2]
+    cache.day_buf[p + 5] = DIGITS2[du * 2 + 1]
+    cache.day_buf[p + 6] = 'T'
+    cache.day_len = p + 7
+    cache.days = days
+    cache.has_day = true
+}
+
 /// Append `v` (ticks of `unit` since the epoch, UTC) as ISO-8601 `YYYY-MM-DDTHH:MM:SS[.fff…]`,
-/// always printing exactly the unit's fractional digits (0, 3, 6 or 9).
-pub fn push_timestamp(mut out: std.bytes.Bytes, v: i64, unit: TimeUnit) {
+/// using `cache` to avoid repeating civil-date math and digit conversion for nearby timestamps.
+pub fn push_timestamp_cached(mut out: std.bytes.Bytes, v: i64, unit: TimeUnit, mut cache: TsCache) {
     let per: i64 = unit.per_second()
     let secs: i64 = floor_div(v, per)
     let frac: i64 = v - secs * per
-    let days: i64 = floor_div(secs, SECS_PER_DAY)
-    let sod: i64 = secs - days * SECS_PER_DAY
-    let (y, m, d) = civil_from_days(days)
-    if y < 0 {
-        out.push_byte('-')
-        push_padded(mut out, 0 - y, 4)
-    } else {
-        push_padded(mut out, y, 4)
+    if !cache.has_sec || secs != cache.secs {
+        let days: i64 = floor_div(secs, SECS_PER_DAY)
+        let sod: u64 = (secs - days * SECS_PER_DAY).to_u64()
+        if !cache.has_day || days != cache.days {
+            fill_day_buf(days, mut cache)
+        }
+        let p: u64 = cache.day_len
+        for k in 0..p {
+            cache.sec_buf[k] = cache.day_buf[k]
+        }
+        let hh: u64 = sod / 3600
+        let rem: u64 = sod - hh * 3600
+        let mm: u64 = rem / 60
+        let ss: u64 = rem - mm * 60
+        p = write_2d_to(mut cache.sec_buf, p, hh)
+        cache.sec_buf[p] = ':'
+        p = write_2d_to(mut cache.sec_buf, p + 1, mm)
+        cache.sec_buf[p] = ':'
+        p = write_2d_to(mut cache.sec_buf, p + 1, ss)
+        cache.sec_len = p
+        cache.secs = secs
+        cache.has_sec = true
     }
-    out.push_byte('-')
-    push_padded(mut out, m, 2)
-    out.push_byte('-')
-    push_padded(mut out, d, 2)
-    out.push_byte('T')
-    push_padded(mut out, sod / 3600, 2)
-    out.push_byte(':')
-    push_padded(mut out, (sod / 60) % 60, 2)
-    out.push_byte(':')
-    push_padded(mut out, sod % 60, 2)
+    out.push_bytes(cache.sec_buf[0..cache.sec_len])
     let fd: u64 = unit.frac_digits()
     if fd > 0 {
-        out.push_byte('.')
-        push_padded(mut out, frac, fd)
+        push_frac_fast(mut out, frac, fd)
     }
+}
+
+/// Append `v` (ticks of `unit` since the epoch, UTC) as ISO-8601 `YYYY-MM-DDTHH:MM:SS[.fff…]`,
+/// always printing exactly the unit's fractional digits (0, 3, 6 or 9).
+pub fn push_timestamp(mut out: std.bytes.Bytes, v: i64, unit: TimeUnit) {
+    let cache = TsCache.new()
+    push_timestamp_cached(mut out, v, unit, mut cache)
+}
+
+/// Append the shortest decimal that parses back to exactly `x` (`NaN`, `inf`, `-inf` for
+/// non-finite values; integral values keep a trailing `.0`), reusing `scratch`.
+pub fn push_f64_buf(mut out: std.bytes.Bytes, x: f64, mut scratch: str) {
+    scratch.clear()
+    scratch.push_f64_shortest(x)
+    out.push_str(scratch)
 }
 
 /// Append the shortest decimal that parses back to exactly `x` (`NaN`, `inf`, `-inf` for

@@ -563,6 +563,11 @@ pub fn write_csv_rows(t: Table, start: u64, count: u64, opts: CsvWriteOptions, m
     let a: u64 = if start < n { start } else { n }
     let b: u64 = if count < n - a { a + count } else { n }
     let m: u64 = t.columns.len()
+    let ts_caches: Vec<TsCache> = Vec.with_capacity(m)
+    for _j in 0..m {
+        ts_caches.push(TsCache.new())
+    }
+    let fscratch: str = ""
     for i in a..b {
         for j in 0..m {
             if j > 0 {
@@ -574,7 +579,10 @@ pub fn write_csv_rows(t: Table, start: u64, count: u64, opts: CsvWriteOptions, m
             }
             match c.data {
                 .Utf8 { s } => push_csv_field(mut out, s.get(i), opts.delimiter),
-                .Int64 { .. } | .Float64 { .. } | .Timestamp { .. } | .Bool { .. } => push_cell_text(mut out, c, i),
+                .Int64 { v } => out.push_i64(v[i]),
+                .Float64 { v } => push_f64_buf(mut out, v[i], mut fscratch),
+                .Timestamp { v, unit } => push_timestamp_cached(mut out, v[i], unit, mut ts_caches[j]),
+                .Bool { v } => out.push_str(if v[i] { "true" } else { "false" }),
             }
         }
         out.push_byte(LF)
@@ -587,6 +595,49 @@ pub fn write_csv(t: Table, opts: CsvWriteOptions, mut out: std.bytes.Bytes) {
         write_csv_header(t, opts, mut out)
     }
     write_csv_rows(t, 0, t.num_rows(), opts, mut out)
+}
+
+/// Format `t` as CSV in parallel across `threads` workers, returning ordered byte chunks whose
+/// concatenation is byte-for-byte identical to [[write_csv]].
+pub fn write_csv_chunks_par(t: Table, opts: CsvWriteOptions, threads: u64) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let n: u64 = t.num_rows()
+    let m: u64 = t.columns.len()
+    if n == 0 {
+        let out: Vec<std.bytes.Bytes> = Vec.new()
+        if opts.header {
+            let b = std.bytes.Bytes.new()
+            write_csv_header(t, opts, mut b)
+            out.push(move b)
+        }
+        return out
+    }
+    if threads <= 1 || n < 4096 {
+        let est: u64 = n * (m * 14 + 2) + 256
+        let cap: u64 = if est > (1u64 << 30) { 1u64 << 30 } else { est }
+        let b = std.bytes.Bytes.with_capacity(cap)
+        write_csv(t, opts, mut b)
+        let out: Vec<std.bytes.Bytes> = Vec.with_capacity(1)
+        out.push(move b)
+        return out
+    }
+    let max_parts: u64 = n / 4096
+    let want_parts: u64 = threads * 2
+    let parts: u64 = if want_parts < max_parts { want_parts } else { max_parts }
+    let parts_clamped: u64 = if parts == 0 { 1 } else { parts }
+    let bounds: Vec<u64> = split_even(n, parts_clamped)
+    par_indexed(threads, parts_clamped, |k: u64| -> std.bytes.Bytes {
+        let a: u64 = bounds[k]
+        let b: u64 = bounds[k + 1]
+        let rows: u64 = b - a
+        let est: u64 = rows * (m * 14 + 2) + 256
+        let cap: u64 = if est > (1u64 << 29) { 1u64 << 29 } else { est }
+        let buf = std.bytes.Bytes.with_capacity(cap)
+        if k == 0 && opts.header {
+            write_csv_header(t, opts, mut buf)
+        }
+        write_csv_rows(t, a, rows, opts, mut buf)
+        buf
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

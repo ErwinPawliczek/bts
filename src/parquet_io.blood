@@ -500,15 +500,20 @@ pub fn write_parquet_par(t: Table, opts: ParquetWriteOptions) -> std.bytes.Bytes
     for _rg in 0..n_rgs {
         rg_chunks.push(Vec.with_capacity(ncols))
     }
+    let total_bytes: u64 = 0
     let idx: u64 = 0
     for r in move encoded {
         let rg: u64 = idx / ncols
         idx += 1
         match move r {
-            .Ok(ch) => rg_chunks[rg].push(move ch),
+            .Ok(ch) => {
+                total_bytes += ch.data.len()
+                rg_chunks[rg].push(move ch)
+            },
             .Err(e) => fail e,
         }
     }
+    w.reserve(total_bytes + 65536)
     let rg: u64 = 0
     for chunks in move rg_chunks {
         let a: u64 = rg * rg_rows

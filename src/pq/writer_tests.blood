@@ -105,3 +105,65 @@ test "thrift writer page header parses back" {
     let v2: i32 = thrift_read_i32(z.buf.view_of(), mut cur)?
     assert v2 == -70000
 }
+
+test "parquet writer dictionary-encodes low-card utf8 with nulls and 1-entry bit_width 0" {
+    let n: u64 = 1000
+    let s1 = bts.StringCol.new()
+    let s2 = bts.StringCol.new()
+    let flags: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        s1.push(if i % 4 == 0 { "AAPL" } else if i % 4 == 1 { "MSFT" } else if i % 4 == 2 { "NVDA" } else { "TSLA" })
+        s2.push("ONLY")
+        flags.push(i % 17 != 0)
+    }
+    let t = bts.Table.new()
+    t.columns.push(bts.Column { name: "sym", data: .Utf8 { s: move s1 }, validity: bts.NullBitmap.from_flags(flags) })
+    t.columns.push(bts.Column { name: "one", data: .Utf8 { s: move s2 }, validity: .None })
+    let b1 = bts.write_parquet(t, bts.ParquetWriteOptions {})?
+    let p2 = bts.ParquetWriteOptions {}
+    p2.threads = 4
+    let b4 = std.bytes.Bytes.new()
+    provide { std.tasks.PoolTasks } {
+        b4 = bts.write_parquet_par(t, p2)?
+    }
+    assert b1.view_of() == b4.view_of()
+    let meta = read_metadata(b1.view_of())?
+    assert meta.row_groups.len() == 1
+    assert meta.row_groups[0].columns[0].meta_data is .Some(m0) && m0.dictionary_page_offset.is_some()
+    assert meta.row_groups[0].columns[1].meta_data is .Some(m1) && m1.dictionary_page_offset.is_some()
+    let back = bts.decode_parquet(b1.view_of(), "<mem>", bts.ParquetOptions {})?
+    assert back.num_rows() == n
+    let c0 = back.col("sym")?
+    let c1 = back.col("one")?
+    for i in 0..n {
+        assert c0.is_null(i) == (i % 17 == 0)
+        if i % 17 != 0 {
+            if c0.data is .Utf8 { s } {
+                let want: str = if i % 4 == 0 { "AAPL" } else if i % 4 == 1 { "MSFT" } else if i % 4 == 2 { "NVDA" } else { "TSLA" }
+                assert s.get(i).eq(want)
+            }
+        }
+        if c1.data is .Utf8 { s } {
+            assert s.get(i).eq("ONLY")
+        }
+    }
+}
+
+test "parquet writer falls back to plain for high-cardinality utf8" {
+    let n: u64 = 300
+    let s = bts.StringCol.new()
+    for i in 0..n {
+        s.push("unique_string_value_$i")
+    }
+    let t = bts.Table.new()
+    t.columns.push(bts.Column { name: "u", data: .Utf8 { s: move s }, validity: .None })
+    let b = bts.write_parquet(t, bts.ParquetWriteOptions {})?
+    let meta = read_metadata(b.view_of())?
+    assert meta.row_groups[0].columns[0].meta_data is .Some(m) && m.dictionary_page_offset.is_none()
+    let back = bts.decode_parquet(b.view_of(), "<mem>", bts.ParquetOptions {})?
+    assert back.num_rows() == n
+    if back.col("u")?.data is .Utf8 { s } {
+        assert s.get(0).eq("unique_string_value_0")
+        assert s.get(299).eq("unique_string_value_299")
+    }
+}

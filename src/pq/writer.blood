@@ -52,6 +52,13 @@ priv fn LeafKind.physical(k: LeafKind) -> PhysicalType {
     }
 }
 
+/// Max distinct entries in one dictionary-encoded `Utf8` column chunk.
+priv const DICT_MAX_ENTRIES: u64 = 16_384
+/// Max total string bytes in one dictionary-encoded `Utf8` column chunk.
+priv const DICT_MAX_BYTES: u64 = 1_048_576
+/// Max rows in one dictionary-encoded data page.
+priv const DICT_PAGE_ROWS: u64 = 262_144
+
 /// Footer facts about one written column chunk.
 @derive(Copy, Eq, Show)
 pub struct ChunkMeta {
@@ -60,6 +67,7 @@ pub struct ChunkMeta {
     priv uncompressed: u64,
     priv compressed: u64,
     priv data_page_offset: u64,
+    priv dict_page_offset: Option<u64>,
 }
 
 /// One encoded column chunk ready to be appended into a [[FileWriter]].
@@ -133,6 +141,11 @@ pub fn FileWriter.write_row_group(mut w: FileWriter, cols: [bts.Column], start: 
     w.num_rows += len
 }
 
+/// Pre-reserve `additional` bytes on the output buffer.
+pub fn FileWriter.reserve(mut w: FileWriter, additional: u64) {
+    w.out.reserve(additional)
+}
+
 /// Append pre-encoded column chunks (one per schema column, in order) as one row group.
 pub fn FileWriter.push_encoded_row_group(mut w: FileWriter, move chunks: Vec<EncodedChunk>, len: u64) fails { bts.BtsError } {
     if chunks.len() != w.specs.len() {
@@ -147,12 +160,17 @@ pub fn FileWriter.push_encoded_row_group(mut w: FileWriter, move chunks: Vec<Enc
         let EncodedChunk { data, meta } = move ch
         let first: u64 = w.out.len()
         w.out.push_bytes(data.view_of())
+        let dict_off: Option<u64> = match meta.dict_page_offset {
+            .Some(d) => .Some(first + d),
+            .None => .None,
+        }
         metas.push(ChunkMeta {
             num_values: meta.num_values,
             nulls: meta.nulls,
             uncompressed: meta.uncompressed,
             compressed: meta.compressed,
-            data_page_offset: first,
+            data_page_offset: first + meta.data_page_offset,
+            dict_page_offset: dict_off,
         })
     }
     w.row_groups.push(RowGroupMeta { chunks: move metas, num_rows: len, file_offset: rg_offset })
@@ -166,46 +184,7 @@ pub fn encode_chunk_standalone(c: bts.Column, kind: LeafKind, codec: Compression
     let comp = std.bytes.Bytes.new()
     let hdr = ThriftWriter.new()
     let table: Vec<u16> = Vec.new()
-    let uncompressed: u64 = 0
-    let compressed: u64 = 0
-    let nulls: u64 = 0
-    let snappy: bool = codec == .Snappy
-    let row: u64 = a
-    while row < b {
-        let pe: u64 = page_end(c, row, b)
-        nulls += encode_page(c, kind, row, pe, mut page)?
-        let raw_len: u64 = page.len()
-        if snappy {
-            comp.clear()
-            snappy_compress(page.view_of(), mut comp, mut table)
-        }
-        let body_len: u64 = if snappy { comp.len() } else { raw_len }
-        if raw_len > 2_147_483_647 || body_len > 2_147_483_647 {
-            fail bts.BtsError.Unsupported { msg: "column '${c.name}': a Parquet page would exceed 2 GiB" }
-        }
-        hdr.reset()
-        hdr.i32_field(1, 0)
-        hdr.i32_field(2, raw_len.to_i32())
-        hdr.i32_field(3, body_len.to_i32())
-        hdr.struct_begin(5)
-        hdr.i32_field(1, (pe - row).to_i32())
-        hdr.i32_field(2, encoding_code(.Plain))
-        hdr.i32_field(3, encoding_code(.Rle))
-        hdr.i32_field(4, encoding_code(.Rle))
-        hdr.struct_end()
-        hdr.stop()
-        let hl: u64 = hdr.buf.len()
-        out.push_bytes(hdr.buf.view_of())
-        if snappy {
-            out.push_bytes(comp.view_of())
-        } else {
-            out.push_bytes(page.view_of())
-        }
-        uncompressed += hl + raw_len
-        compressed += hl + body_len
-        row = pe
-    }
-    let meta = ChunkMeta { num_values: b - a, nulls: nulls, uncompressed: uncompressed, compressed: compressed, data_page_offset: 0 }
+    let meta = encode_chunk_into(c, kind, codec, a, b, mut out, mut page, mut comp, mut hdr, mut table)?
     EncodedChunk { data: move out, meta: meta }
 }
 
@@ -400,50 +379,356 @@ priv fn push_i64_values(v: [i64], validity: Option<bts.NullBitmap>, a: u64, b: u
     }
 }
 
-/// Write rows `[a, b)` of `c` as one column chunk; returns its footer facts.
-priv fn write_chunk(mut w: FileWriter, c: bts.Column, kind: LeafKind, a: u64, b: u64) -> ChunkMeta fails { bts.BtsError } {
-    let first: u64 = w.out.len()
-    let uncompressed: u64 = 0
-    let compressed: u64 = 0
+@overflow(wrap)
+priv fn hash_bytes(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+/// Encode `vals` as a Parquet RLE/bit-packed hybrid stream with `bit_width` in `0..=16`.
+priv fn encode_rle_u32(vals: [u32], bit_width: u64, mut out: std.bytes.Bytes) {
+    let n: u64 = vals.len()
+    if n == 0 || bit_width == 0 {
+        return
+    }
+    let byte_width: u64 = (bit_width + 7) / 8
+    let i: u64 = 0
+    while i < n {
+        let v0: u32 = vals[i]
+        let r: u64 = 1
+        while i + r < n && vals[i + r] == v0 {
+            r += 1
+        }
+        if r >= 8 {
+            put_uvarint(mut out, r << 1)
+            let x: u32 = v0
+            for _b in 0..byte_width {
+                out.push_byte((x & 255u32).to_u8())
+                x = x >> 8u32
+            }
+            i += r
+            continue
+        }
+        let g0: u64 = i
+        let groups: u64 = 0
+        loop {
+            groups += 1
+            i += 8
+            if i >= n || groups >= 64 {
+                break
+            }
+            let rv: u32 = vals[i]
+            let rr: u64 = 1
+            while rr < 8 && i + rr < n && vals[i + rr] == rv {
+                rr += 1
+            }
+            if rr >= 8 {
+                break
+            }
+        }
+        put_uvarint(mut out, (groups << 1) | 1)
+        for g in 0..groups {
+            let acc: u64 = 0
+            let bits: u64 = 0
+            let base: u64 = g0 + g * 8
+            for k in 0..8 {
+                let idx: u64 = base + k
+                let v: u64 = if idx < n { vals[idx].to_u64() } else { 0 }
+                acc = acc | (v << bits)
+                bits += bit_width
+                while bits >= 8 {
+                    out.push_byte((acc & 255u64).to_u8())
+                    acc = acc >> 8
+                    bits -= 8
+                }
+            }
+        }
+        if i > n {
+            i = n
+        }
+    }
+}
+
+/// Try to encode `Utf8` rows `[a, b)` using a `DictionaryPage` + `RLE_DICTIONARY` data pages.
+/// Returns `.None` (leaving `out` untouched) when cardinality or dict bytes exceed thresholds.
+priv fn try_encode_utf8_dict_chunk(
+    c: bts.Column,
+    s: bts.StringCol,
+    codec: CompressionCodec,
+    a: u64,
+    b: u64,
+    mut out: std.bytes.Bytes,
+    mut page: std.bytes.Bytes,
+    mut comp: std.bytes.Bytes,
+    mut hdr: ThriftWriter,
+    mut table: Vec<u16>,
+) -> Option<ChunkMeta> fails { bts.BtsError } {
+    let n: u64 = b - a
+    if n < 16 {
+        return .None
+    }
+    let ht_cap: u64 = 256
+    let ht_mask: u64 = ht_cap - 1
+    let ht_slots: Vec<u32> = Vec.with_capacity(ht_cap)
+    for _k in 0..ht_cap {
+        ht_slots.push(0u32)
+    }
+    let ht_hashes: Vec<u64> = Vec.with_capacity(ht_cap)
+    for _k in 0..ht_cap {
+        ht_hashes.push(0u64)
+    }
+    let dict_lo: Vec<u64> = Vec.with_capacity(128)
+    let dict_hi: Vec<u64> = Vec.with_capacity(128)
+    let dict_bytes: u64 = 0
+    let codes: Vec<u32> = Vec.with_capacity(n)
+    let has_nulls: bool = c.validity.is_some()
+    let bytes_ref: [u8] = s.bytes
+    for i in a..b {
+        if has_nulls && !valid_at(c.validity, i) {
+            continue
+        }
+        let lo: u64 = s.offsets[i]
+        let hi: u64 = s.offsets[i + 1]
+        let slen: u64 = hi - lo
+        if slen > 2_147_483_647 {
+            fail bts.BtsError.Unsupported { msg: "column '${c.name}' row $i: string of $slen bytes is too long for Parquet" }
+        }
+        let slice: [u8] = bytes_ref[lo..hi]
+        let h: u64 = hash_bytes(slice)
+        let pos: u64 = h & ht_mask
+        let found: u32 = 0u32
+        loop {
+            let entry: u32 = ht_slots[pos]
+            if entry == 0u32 {
+                break
+            }
+            if ht_hashes[pos] == h {
+                let did: u64 = (entry - 1u32).to_u64()
+                let dlo: u64 = dict_lo[did]
+                let dhi: u64 = dict_hi[did]
+                if dhi - dlo == slen && bytes_ref[dlo..dhi] == slice {
+                    found = entry
+                    break
+                }
+            }
+            pos = (pos + 1) & ht_mask
+        }
+        if found != 0u32 {
+            codes.push(found - 1u32)
+            continue
+        }
+        let new_id: u64 = dict_lo.len()
+        if new_id >= DICT_MAX_ENTRIES || dict_bytes + 4 + slen > DICT_MAX_BYTES {
+            return .None
+        }
+        if (new_id + 1) * 10 >= ht_cap * 7 {
+            let new_cap: u64 = ht_cap * 2
+            let new_mask: u64 = new_cap - 1
+            let new_slots: Vec<u32> = Vec.with_capacity(new_cap)
+            let new_hashes: Vec<u64> = Vec.with_capacity(new_cap)
+            for _k in 0..new_cap {
+                new_slots.push(0u32)
+                new_hashes.push(0u64)
+            }
+            for old_pos in 0..ht_cap {
+                let e: u32 = ht_slots[old_pos]
+                if e != 0u32 {
+                    let eh: u64 = ht_hashes[old_pos]
+                    let np: u64 = eh & new_mask
+                    while new_slots[np] != 0u32 {
+                        np = (np + 1) & new_mask
+                    }
+                    new_slots[np] = e
+                    new_hashes[np] = eh
+                }
+            }
+            ht_slots = move new_slots
+            ht_hashes = move new_hashes
+            ht_cap = new_cap
+            ht_mask = new_mask
+            pos = h & ht_mask
+            while ht_slots[pos] != 0u32 {
+                pos = (pos + 1) & ht_mask
+            }
+        }
+        dict_lo.push(lo)
+        dict_hi.push(hi)
+        dict_bytes += 4 + slen
+        let id32: u32 = new_id.to_u32()
+        ht_slots[pos] = id32 + 1u32
+        ht_hashes[pos] = h
+        codes.push(id32)
+    }
+    let dict_len: u64 = dict_lo.len()
+    let non_null: u64 = codes.len()
+    if non_null == 0 || (dict_len > 64 && dict_len * 2 > non_null) {
+        return .None
+    }
+    // Write DictionaryPage
+    let dict_offset: u64 = out.len()
+    let snappy: bool = codec == .Snappy
+    page.clear()
+    page.reserve(dict_bytes)
+    for k in 0..dict_len {
+        let dlo: u64 = dict_lo[k]
+        let dhi: u64 = dict_hi[k]
+        page.push_u32_le((dhi - dlo).to_u32())
+        page.push_bytes(bytes_ref[dlo..dhi])
+    }
+    let draw_len: u64 = page.len()
+    if snappy {
+        comp.clear()
+        snappy_compress(page.view_of(), mut comp, mut table)
+    }
+    let dbody_len: u64 = if snappy { comp.len() } else { draw_len }
+    if draw_len > 2_147_483_647 || dbody_len > 2_147_483_647 {
+        fail bts.BtsError.Unsupported { msg: "column '${c.name}': a Parquet dictionary page would exceed 2 GiB" }
+    }
+    hdr.reset()
+    hdr.i32_field(1, 2)
+    hdr.i32_field(2, draw_len.to_i32())
+    hdr.i32_field(3, dbody_len.to_i32())
+    hdr.struct_begin(7)
+    hdr.i32_field(1, dict_len.to_i32())
+    hdr.i32_field(2, encoding_code(.Plain))
+    hdr.struct_end()
+    hdr.stop()
+    let dhl: u64 = hdr.buf.len()
+    out.push_bytes(hdr.buf.view_of())
+    if snappy {
+        out.push_bytes(comp.view_of())
+    } else {
+        out.push_bytes(page.view_of())
+    }
+    let uncompressed: u64 = dhl + draw_len
+    let compressed: u64 = dhl + dbody_len
+    // Write RLE_DICTIONARY data pages
+    let data_offset: u64 = out.len()
+    let bit_width: u64 = if dict_len <= 1 { 0 } else { 64 - (dict_len - 1).leading_zeros() }
     let nulls: u64 = 0
+    let code_pos: u64 = 0
     let row: u64 = a
     while row < b {
-        let pe: u64 = page_end(c, row, b)
-        nulls += encode_page(c, kind, row, pe, mut w.page)?
-        let raw_len: u64 = w.page.len()
-        let snappy: bool = w.codec == .Snappy
-        if snappy {
-            w.comp.clear()
-            snappy_compress(w.page.view_of(), mut w.comp, mut w.table)
+        let pe: u64 = if b - row < DICT_PAGE_ROWS { b } else { row + DICT_PAGE_ROWS }
+        page.clear()
+        page.push_u32_le(0u32)
+        let pnulls: u64 = encode_def_levels(c.validity, row, pe, mut page)
+        page.put_u32_le(0, (page.len() - 4).to_u32())
+        nulls += pnulls
+        let pnn: u64 = (pe - row) - pnulls
+        if pnn > 0 {
+            page.push_byte(bit_width.to_u8())
+            encode_rle_u32(codes[code_pos..code_pos + pnn], bit_width, mut page)
+            code_pos += pnn
         }
-        let body_len: u64 = if snappy { w.comp.len() } else { raw_len }
+        let raw_len: u64 = page.len()
+        if snappy {
+            comp.clear()
+            snappy_compress(page.view_of(), mut comp, mut table)
+        }
+        let body_len: u64 = if snappy { comp.len() } else { raw_len }
         if raw_len > 2_147_483_647 || body_len > 2_147_483_647 {
             fail bts.BtsError.Unsupported { msg: "column '${c.name}': a Parquet page would exceed 2 GiB" }
         }
-        // PageHeader { type: DATA_PAGE, sizes, data_page_header { num_values, PLAIN, RLE, RLE } }
-        w.hdr.reset()
-        w.hdr.i32_field(1, 0)
-        w.hdr.i32_field(2, raw_len.to_i32())
-        w.hdr.i32_field(3, body_len.to_i32())
-        w.hdr.struct_begin(5)
-        w.hdr.i32_field(1, (pe - row).to_i32())
-        w.hdr.i32_field(2, encoding_code(.Plain))
-        w.hdr.i32_field(3, encoding_code(.Rle))
-        w.hdr.i32_field(4, encoding_code(.Rle))
-        w.hdr.struct_end()
-        w.hdr.stop()
-        let hl: u64 = w.hdr.buf.len()
-        w.out.push_bytes(w.hdr.buf.view_of())
+        hdr.reset()
+        hdr.i32_field(1, 0)
+        hdr.i32_field(2, raw_len.to_i32())
+        hdr.i32_field(3, body_len.to_i32())
+        hdr.struct_begin(5)
+        hdr.i32_field(1, (pe - row).to_i32())
+        hdr.i32_field(2, encoding_code(.RleDictionary))
+        hdr.i32_field(3, encoding_code(.Rle))
+        hdr.i32_field(4, encoding_code(.Rle))
+        hdr.struct_end()
+        hdr.stop()
+        let hl: u64 = hdr.buf.len()
+        out.push_bytes(hdr.buf.view_of())
         if snappy {
-            w.out.push_bytes(w.comp.view_of())
+            out.push_bytes(comp.view_of())
         } else {
-            w.out.push_bytes(w.page.view_of())
+            out.push_bytes(page.view_of())
         }
         uncompressed += hl + raw_len
         compressed += hl + body_len
         row = pe
     }
-    ChunkMeta { num_values: b - a, nulls: nulls, uncompressed: uncompressed, compressed: compressed, data_page_offset: first }
+    .Some(ChunkMeta {
+        num_values: n,
+        nulls: nulls,
+        uncompressed: uncompressed,
+        compressed: compressed,
+        data_page_offset: data_offset,
+        dict_page_offset: .Some(dict_offset),
+    })
+}
+
+/// Encode rows `[a, b)` of `c` into `out` (shared by 1T and parallel writers).
+priv fn encode_chunk_into(
+    c: bts.Column,
+    kind: LeafKind,
+    codec: CompressionCodec,
+    a: u64,
+    b: u64,
+    mut out: std.bytes.Bytes,
+    mut page: std.bytes.Bytes,
+    mut comp: std.bytes.Bytes,
+    mut hdr: ThriftWriter,
+    mut table: Vec<u16>,
+) -> ChunkMeta fails { bts.BtsError } {
+    if c.data is .Utf8 { s } {
+        if try_encode_utf8_dict_chunk(c, s, codec, a, b, mut out, mut page, mut comp, mut hdr, mut table)? is .Some(m) {
+            return m
+        }
+    }
+    let first: u64 = out.len()
+    let uncompressed: u64 = 0
+    let compressed: u64 = 0
+    let nulls: u64 = 0
+    let snappy: bool = codec == .Snappy
+    let row: u64 = a
+    while row < b {
+        let pe: u64 = page_end(c, row, b)
+        nulls += encode_page(c, kind, row, pe, mut page)?
+        let raw_len: u64 = page.len()
+        if snappy {
+            comp.clear()
+            snappy_compress(page.view_of(), mut comp, mut table)
+        }
+        let body_len: u64 = if snappy { comp.len() } else { raw_len }
+        if raw_len > 2_147_483_647 || body_len > 2_147_483_647 {
+            fail bts.BtsError.Unsupported { msg: "column '${c.name}': a Parquet page would exceed 2 GiB" }
+        }
+        hdr.reset()
+        hdr.i32_field(1, 0)
+        hdr.i32_field(2, raw_len.to_i32())
+        hdr.i32_field(3, body_len.to_i32())
+        hdr.struct_begin(5)
+        hdr.i32_field(1, (pe - row).to_i32())
+        hdr.i32_field(2, encoding_code(.Plain))
+        hdr.i32_field(3, encoding_code(.Rle))
+        hdr.i32_field(4, encoding_code(.Rle))
+        hdr.struct_end()
+        hdr.stop()
+        let hl: u64 = hdr.buf.len()
+        out.push_bytes(hdr.buf.view_of())
+        if snappy {
+            out.push_bytes(comp.view_of())
+        } else {
+            out.push_bytes(page.view_of())
+        }
+        uncompressed += hl + raw_len
+        compressed += hl + body_len
+        row = pe
+    }
+    ChunkMeta { num_values: b - a, nulls: nulls, uncompressed: uncompressed, compressed: compressed, data_page_offset: first, dict_page_offset: .None }
+}
+
+/// Write rows `[a, b)` of `c` as one column chunk; returns its footer facts.
+priv fn write_chunk(mut w: FileWriter, c: bts.Column, kind: LeafKind, a: u64, b: u64) -> ChunkMeta fails { bts.BtsError } {
+    encode_chunk_into(c, kind, w.codec, a, b, mut w.out, mut w.page, mut w.comp, mut w.hdr, mut w.table)?
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -509,13 +794,21 @@ priv fn encode_file_metadata(mut m: ThriftWriter, w: FileWriter, created_by: str
         for ci in 0..rg.chunks.len() {
             let ch: ChunkMeta = rg.chunks[ci]
             let spec = w.specs[ci]
+            let file_off: u64 = ch.dict_page_offset ?? ch.data_page_offset
             m.list_struct_begin()
-            m.i64_field(2, ch.data_page_offset.to_i64())
+            m.i64_field(2, file_off.to_i64())
             m.struct_begin(3)
             m.i32_field(1, physical_type_code(spec.kind.physical()))
-            m.list_begin(2, CT_I32, 2)
-            m.list_i32(encoding_code(.Plain))
-            m.list_i32(encoding_code(.Rle))
+            if ch.dict_page_offset.is_some() {
+                m.list_begin(2, CT_I32, 3)
+                m.list_i32(encoding_code(.Plain))
+                m.list_i32(encoding_code(.RleDictionary))
+                m.list_i32(encoding_code(.Rle))
+            } else {
+                m.list_begin(2, CT_I32, 2)
+                m.list_i32(encoding_code(.Plain))
+                m.list_i32(encoding_code(.Rle))
+            }
             m.list_begin(3, CT_BINARY, 1)
             m.list_binary(spec.name)
             m.i32_field(4, codec_code(w.codec))
@@ -523,6 +816,9 @@ priv fn encode_file_metadata(mut m: ThriftWriter, w: FileWriter, created_by: str
             m.i64_field(6, ch.uncompressed.to_i64())
             m.i64_field(7, ch.compressed.to_i64())
             m.i64_field(9, ch.data_page_offset.to_i64())
+            if ch.dict_page_offset is .Some(doff) {
+                m.i64_field(11, doff.to_i64())
+            }
             m.struct_begin(12)
             m.i64_field(3, ch.nulls.to_i64())
             m.struct_end()

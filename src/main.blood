@@ -654,18 +654,26 @@ priv fn emit(out: [u8]) needs { std.sys.Stdio } fails { BtsError } {
 
 /// Print or write a result table.
 priv fn emit_table(t: Table, oo: OutputOptions, limit: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BtsError } {
+    if oo.format == .Csv {
+        let tsv: bool = oo.path is .Some(p) && (p.ends_with(".tsv") || p.ends_with(".TSV"))
+        let wo = CsvWriteOptions.default()
+        if tsv {
+            wo.delimiter = 9u8
+        }
+        let chunks: Vec<std.bytes.Bytes> = write_csv_chunks_par(t, wo, oo.threads)
+        match oo.path {
+            .Some(path) => write_output_chunks(path, chunks)?,
+            .None => {
+                for ch in chunks {
+                    emit(ch.view_of())?
+                }
+            },
+        }
+        return
+    }
     let out: std.bytes.Bytes = match oo.format {
         .Parquet => write_parquet_par(t, ParquetWriteOptions { compression: oo.compression, created_by: "bts version $VERSION", threads: oo.threads })?,
-        .Csv => {
-            let tsv: bool = oo.path is .Some(p) && (p.ends_with(".tsv") || p.ends_with(".TSV"))
-            let wo = CsvWriteOptions.default()
-            if tsv {
-                wo.delimiter = 9u8
-            }
-            let b = std.bytes.Bytes.new()
-            write_csv(t, wo, mut b)
-            b
-        },
+        .Csv => std.bytes.Bytes.new(),
         .Table => {
             let b = std.bytes.Bytes.new()
             render_table(t, 0, limit, PrintOptions.default(), mut b)
@@ -675,6 +683,54 @@ priv fn emit_table(t: Table, oo: OutputOptions, limit: u64) needs { std.sys.Fs, 
     match oo.path {
         .Some(path) => write_output(path, out.into_vec())?,
         .None => emit(out.view_of())?,
+    }
+}
+
+/// Write ordered byte chunks directly to `path` without concatenating them into one buffer.
+priv fn write_output_chunks(path: str, chunks: Vec<std.bytes.Bytes>) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+    if path == "-" {
+        for ch in chunks {
+            emit(ch.view_of())?
+        }
+        return
+    }
+    let special: bool = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == .Other
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let r: Result<(), std.sys.IoError> = try {
+        if special {
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+            let w: Result<(), std.sys.IoError> = try {
+                for ch in chunks {
+                    std.sys.Fs.write_all(fd, ch.view_of())?
+                }
+            }
+            std.sys.Fs.close(move fd)?
+            w?
+        } else {
+            let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 420u32)?
+            let write_err: Option<std.sys.IoError> = try {
+                for ch in chunks {
+                    std.sys.AtomicFile.write_all(staged, ch.view_of())?
+                }
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            match write_err {
+                .Some(e) => {
+                    std.sys.AtomicFile.abort(move staged)
+                    fail e
+                },
+                .None => std.sys.AtomicFile.commit(move staged)?,
+            }
+        }
+    }
+    if r is .Err(e) {
+        fail io_error(path, e)
     }
 }
 

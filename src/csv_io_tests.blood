@@ -326,3 +326,50 @@ test "csv quoted bools are bools and bool columns slice and take" {
     render_table(t, 0, 3, PrintOptions.default(), mut out)
     assert out.into_str_lossy().contains("bool")
 }
+
+test "ts cache matches uncached across units, days, and negative years" {
+    let units: [TimeUnit; 4] = [.S, .Ms, .Us, .Ns]
+    let vals: [i64; 10] = [
+        0, 1, 999, 1_000_000, 1_000_001, 86_400_000_000, 86_400_500_123,
+        -1, -1_000_001, -62_167_219_200_000_000,
+    ]
+    for u in units {
+        let cache = TsCache.new()
+        for v in vals {
+            let a = std.bytes.Bytes.new()
+            let b = std.bytes.Bytes.new()
+            push_timestamp(mut a, v, u)
+            push_timestamp_cached(mut b, v, u, mut cache)
+            assert a.view_of() == b.view_of()
+        }
+    }
+}
+
+test "write_csv_chunks_par matches write_csv byte for byte" {
+    let n: u64 = 10_000
+    let ts: Vec<i64> = Vec.with_capacity(n)
+    let sym = StringCol.new()
+    let px: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        ts.push(1_700_000_000_000_000 + (i / 100).to_i64() * 1_000_000 + (i % 100).to_i64() * 123)
+        sym.push(if i % 3 == 0 { "AAPL" } else if i % 3 == 1 { "MSFT,inc" } else { "NVDA" })
+        px.push(100.0 + (i % 50).to_f64() * 0.25)
+    }
+    let t = Table.new()
+    t.columns.push(Column { name: "ts", data: .Timestamp { v: move ts, unit: .Us }, validity: .None })
+    t.columns.push(Column { name: "sym", data: .Utf8 { s: move sym }, validity: .None })
+    t.columns.push(Column { name: "px", data: .Float64 { v: move px }, validity: .None })
+    let opts = CsvWriteOptions.default()
+    let seq = std.bytes.Bytes.new()
+    write_csv(t, opts, mut seq)
+    let chunks: Vec<std.bytes.Bytes> = Vec.new()
+    provide { std.tasks.PoolTasks } {
+        chunks = write_csv_chunks_par(t, opts, 4)
+    }
+    assert chunks.len() > 1
+    let joined = std.bytes.Bytes.new()
+    for ch in chunks {
+        joined.push_bytes(ch.view_of())
+    }
+    assert joined.view_of() == seq.view_of()
+}
