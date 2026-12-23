@@ -54,11 +54,6 @@ pub fn Table.col(t: Table, name: str) -> view Column fails { BtsError } {
     }
 }
 
-/// Borrow column `i`.
-pub fn Table.col_at(t: Table, i: u64) -> view Column {
-    t.columns[i]
-}
-
 /// Append a column (fails on a duplicate name or a length mismatch).
 pub fn Table.push_column(mut t: Table, move c: Column) fails { BtsError } {
     if t.col_index(c.name).is_some() {

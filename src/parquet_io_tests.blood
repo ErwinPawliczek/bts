@@ -9,7 +9,10 @@ priv fn fixture(name: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.s
 }
 
 priv fn load(name: str, opts: ParquetOptions) -> Table needs { std.sys.Fs } fails { BtsError } {
-    read_parquet("$FIX/$name", opts)?
+    let buf = std.sys.Fs.read_regular_bounded("$FIX/$name", 1u64 << 24) catch {
+        std.sys.IoError { kind, path } => fail io_error(name, std.sys.IoError { kind: kind, path: path }),
+    }
+    decode_parquet(buf.view_of(), name, opts)?
 }
 
 /// Assert `t` holds rows `0..n` of the fixture `basic_table` (all six columns, file order).
@@ -78,7 +81,7 @@ priv fn check_basic(t: Table, n: u64) needs { std.test.Asserts } fails { BtsErro
 
 test "parquet multiple row groups snappy dictionary and nulls" {
     provide { std.sys.Host } {
-        let t = load("basic_snappy_rg.parquet", ParquetOptions.default())?
+        let t = load("basic_snappy_rg.parquet", ParquetOptions {})?
         check_basic(t, 10)?
     }
 }
@@ -103,8 +106,8 @@ test "parquet v2 pages zstd delta and byte stream split" {
 
 test "parquet one row and zero rows" {
     provide { std.sys.Host } {
-        check_basic(load("one_row.parquet", ParquetOptions.default())?, 1)?
-        let e = load("empty.parquet", ParquetOptions.default())?
+        check_basic(load("one_row.parquet", ParquetOptions {})?, 1)?
+        let e = load("empty.parquet", ParquetOptions {})?
         assert e.num_rows() == 0
         assert e.num_cols() == 6
         assert e.col("ts")?.col_type() == .Timestamp { unit: .Ns }
@@ -113,7 +116,7 @@ test "parquet one row and zero rows" {
 
 test "parquet gzip plain date millis and uint32" {
     provide { std.sys.Host } {
-        let t = load("gzip_plain.parquet", ParquetOptions.default())?
+        let t = load("gzip_plain.parquet", ParquetOptions {})?
         assert t.num_rows() == 4
         let d = t.col("d")?
         assert d.col_type() == .Timestamp { unit: .S }
@@ -162,7 +165,7 @@ test "parquet max rows stops at row group boundaries and trims" {
 
 test "parquet unsupported types fail clearly but other columns load" {
     provide { std.sys.Host } {
-        let msg = try { let _ = load("unsupported_types.parquet", ParquetOptions.default())?; "" } catch {
+        let msg = try { let _ = load("unsupported_types.parquet", ParquetOptions {})?; "" } catch {
             BtsError.Unsupported { msg } => msg,
             _ => ?,
         }
@@ -183,11 +186,11 @@ test "parquet unsupported types fail clearly but other columns load" {
 
 test "parquet nested and int96 schemas are rejected" {
     provide { std.sys.Host } {
-        let nested = try { let _ = load("nested.parquet", ParquetOptions.default())?; "" } catch {
+        let nested = try { let _ = load("nested.parquet", ParquetOptions {})?; "" } catch {
             e => e.message(),
         }
         assert nested.contains("nested")
-        let i96 = try { let _ = load("int96.parquet", ParquetOptions.default())?; "" } catch {
+        let i96 = try { let _ = load("int96.parquet", ParquetOptions {})?; "" } catch {
             e => e.message(),
         }
         assert i96.contains("INT96")
@@ -195,7 +198,7 @@ test "parquet nested and int96 schemas are rejected" {
 }
 
 test "parquet non parquet bytes are rejected" {
-    let r = try { let _ = decode_parquet("a,b\n1,2\n", "x.csv", ParquetOptions.default())?; "" } catch {
+    let r = try { let _ = decode_parquet("a,b\n1,2\n", "x.csv", ParquetOptions {})?; "" } catch {
         e => e.message(),
     }
     assert r.contains("PAR1")
@@ -208,7 +211,7 @@ test "parquet truncated files fail without trapping" {
         let n: u64 = all.len()
         let cut: u64 = 0
         while cut < n {
-            let ok = try { let _ = decode_parquet(all[0..cut], "t", ParquetOptions.default())?; true } catch { BtsError.Parquet { .. } => false, _ => ? }
+            let ok = try { let _ = decode_parquet(all[0..cut], "t", ParquetOptions {})?; true } catch { BtsError.Parquet { .. } => false, _ => ? }
             assert !ok
             cut += 37
         }
@@ -227,7 +230,7 @@ test "parquet corrupted bytes never trap" {
                 let saved: u8 = data[i]
                 data[i] = saved ^ 0x5au8
                 // Either a clean error or some decoded table; the point is no trap or hang.
-                let _ = try { let t = decode_parquet(data, f, ParquetOptions.default())?; t.num_rows() } catch { BtsError.Parquet { .. } | BtsError.Unsupported { .. } => 0, _ => ? }
+                let _ = try { let t = decode_parquet(data, f, ParquetOptions {})?; t.num_rows() } catch { BtsError.Parquet { .. } | BtsError.Unsupported { .. } => 0, _ => ? }
                 data[i] = saved
                 i += 3
             }
@@ -254,7 +257,7 @@ test "parquet info summarizes metadata without reading pages" {
 
 test "parquet duckdb int32 delta with 33 bit miniblocks" {
     provide { std.sys.Host } {
-        let t = load("duckdb_delta33.parquet", ParquetOptions.default())?
+        let t = load("duckdb_delta33.parquet", ParquetOptions {})?
         assert t.num_rows() == 1000
         let v = t.col("v")?
         let u = t.col("u")?

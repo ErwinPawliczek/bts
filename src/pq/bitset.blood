@@ -52,14 +52,6 @@ priv fn bitset_set(mut bits: [u64], idx: u64) {
     bits[w] = bits[w] | (1u64 << (idx & 63))
 }
 
-/// Clear bit `idx` in `bits` (caller guarantees `idx / 64 < bits.len()`).
-@inline(always)
-@overflow(wrap)
-priv fn bitset_clear(mut bits: [u64], idx: u64) {
-    let w: u64 = idx >> 6
-    bits[w] = bits[w] & ((1u64 << (idx & 63)) ^ std.u64.MAX)
-}
-
 /// Set `count` bits starting at `start` to 1 using word-level OR masks.
 @inline
 @overflow(wrap)

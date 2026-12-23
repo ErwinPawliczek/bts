@@ -83,14 +83,6 @@ priv fn repetition_from_i32(code: i32) -> RepetitionType fails { Error } {
     fail .InvalidThrift
 }
 
-pub fn RepetitionType.label(rt: RepetitionType) -> str {
-    match rt {
-        .Required => "REQUIRED",
-        .Optional => "OPTIONAL",
-        .Repeated => "REPEATED",
-    }
-}
-
 /// Parquet page/value encodings (`parquet.thrift` `Encoding`).
 @derive(Copy, Eq, Show)
 pub enum Encoding {
@@ -1037,16 +1029,6 @@ priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } 
         key_value_metadata: move kv,
         created_by: move created_by,
     }
-}
-
-/// Find a leaf column index by exact column name.
-pub fn find_column(meta: FileMetaData, name: str) -> u64 fails { Error } {
-    for i in 0..meta.leaves.len() {
-        if meta.leaves[i].name == name {
-            return i
-        }
-    }
-    fail .ColumnNotFound { name: name.clone() }
 }
 
 priv fn decode_data_page_v1(data: [u8], mut cur: ThriftCursor, depth: u64) -> DataPageHeader fails { Error } {

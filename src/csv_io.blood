@@ -35,10 +35,6 @@ pub struct CsvOptions {
     pub max_rows: Option<u64> = .None
 }
 
-/// Default options: comma-separated with a header row.
-pub fn CsvOptions.default() -> CsvOptions {
-    CsvOptions {}
-}
 
 /// How to write CSV.
 @derive(Copy)
@@ -307,14 +303,6 @@ priv fn ColBuilder.push_cell(mut cb: ColBuilder, data: [u8], f: Field, name: str
     }
 }
 
-/// Read a CSV file from disk.
-pub fn read_csv(path: str, opts: CsvOptions) -> Table needs { std.sys.Fs } fails { BtsError } {
-    let buf = std.sys.Fs.read_regular_bounded(path, MAX_INPUT_BYTES) catch {
-        std.sys.IoError { kind, path: p } => fail io_error(path, std.sys.IoError { kind: kind, path: p }),
-    }
-    parse_csv(buf.view_of(), opts)?
-}
-
 /// Largest input file `bts` reads into memory (64 GiB).
 pub const MAX_INPUT_BYTES: u64 = 68_719_476_736
 
@@ -560,15 +548,6 @@ pub fn write_csv(t: Table, opts: CsvWriteOptions, mut out: std.bytes.Bytes) {
         write_csv_header(t, opts, mut out)
     }
     write_csv_rows(t, 0, t.num_rows(), opts, mut out)
-}
-
-/// Write `t` as CSV to `path` (replacing it).
-pub fn write_csv_file(t: Table, path: str, opts: CsvWriteOptions) needs { std.sys.Fs } fails { BtsError } {
-    let out = std.bytes.Bytes.new()
-    write_csv(t, opts, mut out)
-    std.sys.Fs.write(path, out.into_vec()) catch {
-        std.sys.IoError { kind, path: p } => fail io_error(path, std.sys.IoError { kind: kind, path: p }),
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

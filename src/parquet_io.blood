@@ -20,11 +20,6 @@ pub struct ParquetOptions {
     pub max_rows: Option<u64> = .None
 }
 
-/// Default options: every column, every row.
-pub fn ParquetOptions.default() -> ParquetOptions {
-    ParquetOptions {}
-}
-
 /// How one Parquet leaf column maps onto `bts`.
 @derive(Copy, Eq, Show)
 priv struct Plan {
@@ -130,14 +125,6 @@ pub fn bts.pq.LogicalKind.label(lg: bts.pq.LogicalKind) -> str {
 
 priv fn pq_error(path: str, e: bts.pq.Error) -> BtsError {
     BtsError.Parquet { path: path.clone(), msg: e.message() }
-}
-
-/// Read a Parquet file from disk.
-pub fn read_parquet(path: str, opts: ParquetOptions) -> Table needs { std.sys.Fs } fails { BtsError } {
-    let buf = std.sys.Fs.read_regular_bounded(path, MAX_INPUT_BYTES) catch {
-        std.sys.IoError { kind, path: p } => fail io_error(path, std.sys.IoError { kind: kind, path: p }),
-    }
-    decode_parquet(buf.view_of(), path, opts)?
 }
 
 /// Decode an in-memory Parquet file (`path` only labels error messages).

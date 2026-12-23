@@ -8,7 +8,7 @@ priv fn csv_of(t: Table) -> str {
 }
 
 priv fn parse_default(text: str) -> Table fails { BtsError } {
-    parse_csv(text, CsvOptions.default())?
+    parse_csv(text, CsvOptions {})?
 }
 
 test "csv empty input gives an empty table" {

@@ -130,16 +130,6 @@ pub fn ValidityBuilder.new(capacity: u64) -> ValidityBuilder {
     ValidityBuilder { bits: Vec.new(), len: 0, nulls: 0, cap_hint: capacity }
 }
 
-/// Rows appended so far.
-pub fn ValidityBuilder.len(b: ValidityBuilder) -> u64 {
-    b.len
-}
-
-/// Nulls appended so far.
-pub fn ValidityBuilder.null_count(b: ValidityBuilder) -> u64 {
-    b.nulls
-}
-
 /// Materialize the bitmap with every row so far valid (called on the first null).
 @cold
 priv fn ValidityBuilder.materialize(mut b: ValidityBuilder) {
@@ -256,15 +246,6 @@ pub fn StringCol.push(mut s: StringCol, v: [u8]) {
 @inline
 pub fn StringCol.push_empty(mut s: StringCol) {
     s.offsets.push(s.bytes.len())
-}
-
-/// Build from a list of strings (convenience for tests and small tables).
-pub fn StringCol.from_strs(vals: [str]) -> StringCol {
-    let s = StringCol.new()
-    for v in vals {
-        s.push(v)
-    }
-    s
 }
 
 // ---------------------------------------------------------------------------------------------

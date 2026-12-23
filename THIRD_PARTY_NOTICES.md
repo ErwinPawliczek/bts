@@ -15,11 +15,11 @@ adapted from Blood's `pkg/parquet` package.
 | `bts` file | Upstream file(s) | Local changes |
 |---|---|---|
 | `src/pq/thrift.blood` | `pkg/parquet/thrift.blood` | namespace `bts.pq`; removed the unused `I128` accumulator; added `Error.Unsupported` and `Error.message()` |
-| `src/pq/meta.blood` | `pkg/parquet/meta.blood` | namespace; decodes `LogicalType`/`ConvertedType` details (timestamp unit, DATE, DECIMAL, TIME, INTEGER signedness) into `LogicalKind`; column names in schema errors |
+| `src/pq/meta.blood` | `pkg/parquet/meta.blood` | namespace; decodes `LogicalType`/`ConvertedType` details (timestamp unit, DATE, DECIMAL, TIME, INTEGER signedness) into `LogicalKind`; column names in schema errors; removed the unused `RepetitionType.label` and `find_column` |
 | `src/pq/snappy.blood` | `pkg/parquet/snappy.blood` | namespace only |
-| `src/pq/rle.blood` | `pkg/parquet/encoding/rle.blood` | namespace only |
+| `src/pq/rle.blood` | `pkg/parquet/encoding/rle.blood` | namespace; removed the unused `read_rle_dict_chunk` |
 | `src/pq/delta.blood` | `pkg/parquet/encoding/delta.blood` | namespace; appends instead of replacing and returns bytes consumed; accepts 33–64-bit INT32 miniblocks (as written by DuckDB) by decoding modulo 2^32 |
-| `src/pq/bitset.blood` | `pkg/parquet/encoding.blood` (bitset helpers) | namespace; only the helpers used for definition levels |
+| `src/pq/bitset.blood` | `pkg/parquet/encoding.blood` (bitset helpers) | namespace; only the helpers used for definition levels (`bitset_clear` removed as unused) |
 | `src/pq/reader.blood` | `pkg/parquet/reader.blood`, `pkg/parquet/reader/page.blood` | replaced the sum/stats/filter query engine with a column materializer (PLAIN, dictionary, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT → typed `bts` vectors + validity bitmap) |
 
 Each adapted file starts with a header naming its upstream file and this license.

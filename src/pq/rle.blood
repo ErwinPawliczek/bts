@@ -333,22 +333,6 @@ priv fn read_rle_chunk(
     }
 }
 
-/// Like `read_rle_chunk`, and also checks that an RLE run's dictionary code is `< dict_len`.
-@inline(always)
-@overflow(wrap)
-priv fn read_rle_dict_chunk(
-    src: [u8],
-    mut pos: u64,
-    bit_width: u64,
-    byte_width: u64,
-    rem: u64,
-    dict_len: u64,
-) -> RleChunk fails { Error } {
-    let chunk: RleChunk = read_rle_chunk(src, mut pos, bit_width, byte_width, rem)?
-    if chunk is .Run { val, .. } && val.to_u64() >= dict_len { fail .InvalidDictionary }
-    chunk
-}
-
 /// Decode `count` unsigned integers (`bit_width` in `1..=32`) from a Parquet RLE/Bit-Packed
 /// Hybrid stream `src` into `dst[0..count]`.
 @inline(always)
