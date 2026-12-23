@@ -1,0 +1,5 @@
+Package {
+    name: "bts"
+    src: "src"
+    entry: "bts.main"
+}
