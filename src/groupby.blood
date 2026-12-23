@@ -1,10 +1,11 @@
 /// Hash group-by: `sum`, `count`, `mean`, `min`, `max` of one numeric column per key.
 ///
-/// Keys (`Int64`, `Timestamp`, or `Utf8`) are interned by [[KeyIndex]] — string keys are hashed
-/// and compared in place, with no per-row allocation. Null keys form their own group. Null and
-/// NaN values are skipped; `count` counts the remaining values (SQL `COUNT(col)`), and a group
-/// with none has null `sum`/`mean`/`min`/`max` and `count` 0. Output groups are sorted by key
-/// (integers ascending, strings bytewise), the null group last.
+/// Keys (one or more `Int64`, `Timestamp`, `Utf8`, or `Bool` columns) are interned by
+/// [[MultiKeyIndex]] — string keys are hashed and compared in place, with no per-row allocation.
+/// Null keys form their own group. Null and NaN values are skipped; `count` counts the remaining
+/// values (SQL `COUNT(col)`), and a group with none has null `sum`/`mean`/`min`/`max` and `count`
+/// 0. Output groups are sorted by key, column by column (integers ascending, strings bytewise),
+/// a null key value last.
 namespace bts
 
 /// A group-by aggregate.
@@ -52,7 +53,8 @@ pub fn parse_agg_ops(s: str) -> Vec<AggOp> fails { BtsError } {
 
 /// What [[group_by]] computes.
 pub struct GroupByOptions {
-    /// Key column (`Int64`, `Timestamp`, or `Utf8`).
+    /// Key column(s): one name, or several comma-separated (`"sym,venue"`), each `Int64`,
+    /// `Timestamp`, `Utf8`, or `Bool`.
     pub by: str
     /// Value column (`Float64` or `Int64`).
     pub col: str
@@ -139,9 +141,12 @@ pub fn group_by(t: Table, opts: GroupByOptions) -> Table fails { BtsError } {
     if opts.ops.is_empty() {
         fail BtsError.Invalid { msg: "group-by needs at least one aggregate" }
     }
-    let kc = t.col(opts.by)?
+    let keys: Vec<str> = key_names(opts.by)?
+    if keys.is_empty() {
+        fail BtsError.Usage { msg: "group-by needs at least one key column" }
+    }
     let vc = t.col(opts.col)?
-    let gr = KeyIndex.build(kc, true)?
+    let gr = MultiKeyIndex.build(t, keys, true)?
     let groups: u64 = gr.index.len()
     let acc = new_accum(groups)
     let is_int: bool = match vc.data {
@@ -158,11 +163,13 @@ pub fn group_by(t: Table, opts: GroupByOptions) -> Table fails { BtsError } {
     if is_int && acc.overflow && opts.ops.contains(.Sum) {
         fail BtsError.Invalid { msg: "integer overflow in sum of '${opts.col}'; cast it to f64 first" }
     }
-    let order: Vec<u32> = gr.index.sorted_groups(kc)
+    let order: Vec<u32> = gr.index.sorted_groups(t)?
     let k: u64 = order.len()
     let nonempty: Vec<bool> = [acc.cnt[g.to_u64()] > 0 for g in order]
     let out = Table.new()
-    out.push_column(gr.index.key_column(kc, order, opts.by))?
+    for kc in move gr.index.key_columns(t, order)? {
+        out.push_column(move kc)?
+    }
     for op in opts.ops {
         let name: str = "${opts.col}_${op.label()}"
         let c: Column = match op {

@@ -366,3 +366,256 @@ pub fn KeyIndex.describe(ix: KeyIndex, build: Column, g: u32) -> str {
     push_cell_text(mut out, build, ix.reps[g.to_u64()])
     out.into_str_lossy()
 }
+
+// ---------------------------------------------------------------------------------------------
+// Composite (multi-column) keys
+// ---------------------------------------------------------------------------------------------
+
+/// Key column names of a `by` option: comma-separated (`"sym,venue"`), trimmed, empty parts
+/// dropped. Fails when a name is listed twice.
+pub fn key_names(by: str) -> Vec<str> fails { BtsError } {
+    let out: Vec<str> = Vec.new()
+    for part in by.split(",") {
+        let p: str = part.trim()
+        if p.is_empty() {
+            continue
+        }
+        if out.contains(p) {
+            fail BtsError.Usage { msg: "key column '$p' is listed twice in --by" }
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// Dense interning of a composite key: one or more key columns (`Int64`, `Timestamp`, `Utf8`,
+/// `Bool`, mixed freely) of one table.
+///
+/// Each key column is interned on its own by a [[KeyIndex]] (string bytes hashed and compared in
+/// place). The per-column group ids are then folded left to right: ids `(a, b)` pack into one
+/// `i64` (`a << 32 | b`) that the integer path interns again. No step allocates per row; the
+/// only scratch is one packed `i64` per row per fold. A single key column skips folding, so
+/// `--by sym` costs exactly one [[KeyIndex.build]].
+///
+/// Null handling follows the per-column indexes: with `null_group`, a null is one more value of
+/// its column (so `(null, X)` and `(null, Y)` are different groups); without it, a row with a
+/// null in any key column gets `NO_GROUP`.
+pub struct MultiKeyIndex {
+    priv names: Vec<str>,
+    /// One index per key column.
+    priv parts: Vec<KeyIndex>,
+    /// `folds[c - 1]` interns (composite id of columns `0..c`, part id of column `c`).
+    priv folds: Vec<KeyIndex>,
+    /// Per group: its part group ids (`len() * names.len()` entries).
+    priv tuples: Vec<u32>,
+    /// Per group: the first row holding its key.
+    priv reps: Vec<u64>,
+}
+
+/// Result of [[MultiKeyIndex.build]]: the index plus each row's group id.
+pub struct MultiGrouping {
+    pub index: MultiKeyIndex,
+    pub gids: Vec<u32>,
+}
+
+/// Number of groups.
+pub fn MultiKeyIndex.len(ix: MultiKeyIndex) -> u64 {
+    ix.reps.len()
+}
+
+/// Pack two group id vectors into one `i64` per row (`NO_GROUP` on either side gives a null).
+priv fn pack_ids(a: [u32], b: [u32]) -> (Vec<i64>, Option<NullBitmap>) {
+    let n: u64 = a.len()
+    let packed: Vec<i64> = Vec.with_capacity(n)
+    let vb = ValidityBuilder.new(n)
+    for i in 0..n {
+        let x: u32 = a[i]
+        let y: u32 = b[i]
+        if x == NO_GROUP || y == NO_GROUP {
+            packed.push(0)
+            vb.push(false)
+        } else {
+            packed.push(((x.to_u64() << 32) | y.to_u64()).to_i64())
+            vb.push(true)
+        }
+    }
+    (packed, vb.finish())
+}
+
+/// Add the integer key `k`, known to be absent, as a new group first seen at `row`.
+priv fn insert_new_int(mut ix: KeyIndex, k: i64, row: u64) -> u32 {
+    let h: u64 = hash_u64(k.to_u64())
+    let s: u64 = h & ix.mask
+    while ix.slots[s] != 0u32 {
+        s = (s + 1) & ix.mask
+    }
+    let g = add_group(mut ix, h, k, row)
+    ix.slots[s] = g + 1u32
+    if ix.reps.len() * 2 > ix.mask {
+        grow(mut ix)
+    }
+    g
+}
+
+/// Intern pairs `(a[i], b[i])` (`a[i] < ga`, `b[i] < gb`, or `NO_GROUP`) into dense ids in
+/// first appearance order; `NO_GROUP` on either side stays `NO_GROUP`. The returned index holds
+/// each distinct pair packed as `a << 32 | b`.
+///
+/// When `ga * gb` is small (at most about one slot per row) a flat `ga * gb` table maps each
+/// pair straight to its id and only distinct pairs are hashed; otherwise every row is hashed.
+priv fn fold_ids(a: [u32], b: [u32], ga: u64, gb: u64) -> Grouping {
+    let n: u64 = a.len()
+    if ga * gb <= n + 65536 {
+        let table: Vec<u32> = Vec.filled(ga * gb, NO_GROUP)
+        let ix = new_index(.Int, 1024)
+        let gids: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n {
+            let x: u32 = a[i]
+            let y: u32 = b[i]
+            if x == NO_GROUP || y == NO_GROUP {
+                gids.push(NO_GROUP)
+                continue
+            }
+            let s: u64 = x.to_u64() * gb + y.to_u64()
+            let g: u32 = table[s]
+            if g == NO_GROUP {
+                g = insert_new_int(mut ix, ((x.to_u64() << 32) | y.to_u64()).to_i64(), i)
+                table[s] = g
+            }
+            gids.push(g)
+        }
+        return Grouping { index: move ix, gids: move gids }
+    }
+    let (packed, validity) = pack_ids(a, b)
+    let ix = new_index(.Int, 1024)
+    let gids: Vec<u32> = Vec.with_capacity(n)
+    intern_ints(mut ix, packed, validity, false, mut gids)
+    Grouping { index: move ix, gids: move gids }
+}
+
+/// Intern every row of the key columns `names` of `t` (see [[MultiKeyIndex]]). Group ids follow
+/// first appearance.
+pub fn MultiKeyIndex.build(t: Table, names: [str], null_group: bool) -> MultiGrouping fails { BtsError } {
+    if names.is_empty() {
+        fail BtsError.Invalid { msg: "a composite key needs at least one key column" }
+    }
+    let parts: Vec<KeyIndex> = Vec.new()
+    let folds: Vec<KeyIndex> = Vec.new()
+    let gids: Vec<u32> = []
+    for c in 0..names.len() {
+        let gr = KeyIndex.build(t.col(names[c])?, null_group)?
+        let Grouping { index, gids: pg } = move gr
+        let gb: u64 = index.len()
+        parts.push(move index)
+        if c == 0 {
+            gids = move pg
+        } else {
+            let ga: u64 = if c == 1 { parts[0].len() } else { folds[c - 2].len() }
+            let fr = fold_ids(gids, pg, ga, gb)
+            let Grouping { index: fx, gids: fg } = move fr
+            folds.push(move fx)
+            gids = move fg
+        }
+    }
+    let k: u64 = names.len()
+    // Unfold each composite id into its part ids; the last index's first rows are the reps.
+    let reps: Vec<u64> = if k == 1 { parts[0].reps.clone() } else { folds[k - 2].reps.clone() }
+    let groups: u64 = reps.len()
+    let tuples: Vec<u32> = Vec.filled(groups * k, 0u32)
+    for g in 0..groups {
+        let cur: u64 = g
+        let c: u64 = k
+        while c > 1 {
+            c -= 1
+            let packed: u64 = folds[c - 1].ints[cur].to_u64()
+            tuples[g * k + c] = (packed & 0xffffffffu64).to_u32()
+            cur = packed >> 32
+        }
+        tuples[g * k] = cur.to_u32()
+    }
+    let ix = MultiKeyIndex { names: names.to_vec(), parts: move parts, folds: move folds, tuples: move tuples, reps: move reps }
+    MultiGrouping { index: move ix, gids: move gids }
+}
+
+/// Group id of every row of `probe` in an index built from `build` (both tables hold the key
+/// columns under the same names); `NO_GROUP` for rows with a null key column or a key the index
+/// does not hold. Fails when a key column's type differs between the tables.
+pub fn MultiKeyIndex.probe(ix: MultiKeyIndex, build: Table, probe: Table) -> Vec<u32> fails { BtsError } {
+    let gids: Vec<u32> = []
+    for c in 0..ix.names.len() {
+        let nm: str = ix.names[c].clone()
+        let pg: Vec<u32> = ix.parts[c].probe(build.col(nm)?, probe.col(nm)?)?
+        if c == 0 {
+            gids = move pg
+        } else {
+            let (packed, validity) = pack_ids(gids, pg)
+            let out: Vec<u32> = Vec.with_capacity(packed.len())
+            probe_ints(ix.folds[c - 1], packed, validity, mut out)
+            gids = move out
+        }
+    }
+    gids
+}
+
+/// Group ids ordered lexicographically by key: column by column, each as in
+/// [[KeyIndex.sorted_groups]] (integers ascending, `false < true`, strings bytewise, null last).
+pub fn MultiKeyIndex.sorted_groups(ix: MultiKeyIndex, build: Table) -> Vec<u32> fails { BtsError } {
+    let k: u64 = ix.names.len()
+    if k == 1 {
+        return ix.parts[0].sorted_groups(build.col(ix.names[0])?)
+    }
+    let groups: u64 = ix.len()
+    // LSD: stable radix sorts by each column's rank, last column first.
+    let perm: Vec<u64> = [g for g in 0..groups]
+    let c: u64 = k
+    while c > 0 {
+        c -= 1
+        let ranks: Vec<u32> = group_ranks(ix.parts[c].sorted_groups(build.col(ix.names[c])?))
+        let keys: Vec<i64> = [ranks[ix.tuples[g * k + c].to_u64()].to_i64() for g in perm]
+        let p2: Vec<u64> = sort_permutation(keys, .None)
+        perm = [perm[q] for q in p2]
+    }
+    [g.to_u32() for g in perm]
+}
+
+/// One row per listed group: the key columns of `build`, with their names and types.
+pub fn MultiKeyIndex.key_columns(ix: MultiKeyIndex, build: Table, groups: [u32]) -> Vec<Column> fails { BtsError } {
+    if ix.names.len() == 1 {
+        let nm: str = ix.names[0].clone()
+        return [ix.parts[0].key_column(build.col(nm)?, groups, nm)]
+    }
+    let rows: Vec<u64> = [ix.reps[g.to_u64()] for g in groups]
+    let out: Vec<Column> = Vec.new()
+    for nm in ix.names {
+        out.push(build.col(nm)?.take(rows))
+    }
+    out
+}
+
+/// Text of the key of group `g` (for messages): `AAPL` for one key column, `(AAPL, X)` for
+/// several; `null` for null values and `NO_GROUP`.
+pub fn MultiKeyIndex.describe(ix: MultiKeyIndex, build: Table, g: u32) -> str fails { BtsError } {
+    if g == NO_GROUP {
+        return "null"
+    }
+    let k: u64 = ix.names.len()
+    if k == 1 {
+        return ix.parts[0].describe(build.col(ix.names[0])?, g)
+    }
+    let r: u64 = ix.reps[g.to_u64()]
+    let out = std.bytes.Bytes.new()
+    out.push_str("(")
+    for c in 0..k {
+        if c > 0 {
+            out.push_str(", ")
+        }
+        let kc = build.col(ix.names[c])?
+        if kc.is_null(r) {
+            out.push_str("null")
+        } else {
+            push_cell_text(mut out, kc, r)
+        }
+    }
+    out.push_str(")")
+    out.into_str_lossy()
+}

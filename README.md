@@ -146,16 +146,17 @@ sample, those symbols have no earlier quote.
 ```text
 bts info FILE [--ts c1,c2] [CSV options]
 bts head FILE [-n N] [--cols c1,c2] [--format table|csv|parquet] [-o OUT] [--ts c1,c2] [CSV options]
-bts asof LEFT RIGHT --on TS [--right-on TS] [--by KEY] [--left-cols ...] [--right-cols ...] [--sort]
-bts bars FILE --ts TS --every DUR --price PX [--volume VOL] [--by KEY] [--sort]
-bts rolling FILE --col X --window W --ops sum,mean,min,max [--by KEY] [--ts TS] [--sort]
+bts asof LEFT RIGHT --on TS [--right-on TS] [--by KEYS] [--left-cols ...] [--right-cols ...] [--sort]
+bts bars FILE --ts TS --every DUR --price PX [--volume VOL] [--by KEYS] [--sort]
+bts rolling FILE --col X --window W --ops sum,mean,min,max [--by KEYS] [--ts TS] [--sort]
              [--min-periods M] [--keep c1,c2]
-bts groupby FILE --by KEY --col X --ops sum,count,mean,min,max
+bts groupby FILE --by KEYS --col X --ops sum,count,mean,min,max
 
 every command:  --format table|csv|parquet   -o OUT   --compression snappy|none
                 (CSV options) --delimiter C|tab (alias --delim)   --no-header
 time commands:  --ts-unit ns|us|ms|s (unit of CSV time columns)
 FILE = -        read CSV from stdin (asof: at most one side)
+KEYS           one key column (--by sym) or a comma-separated composite key (--by sym,venue)
 ```
 
 `bts --help` and `bts COMMAND --help` (or `bts help COMMAND`) document every option.
@@ -185,6 +186,7 @@ $ bts asof trades.parquet quotes.parquet --on ts --by sym --right-cols bid,ask
 $ bts bars trades.parquet --ts ts --every 5m --price px --volume qty --by sym -o bars.csv
 $ bts rolling trades.parquet --col px --window 100 --ops mean,min,max --by sym --ts ts
 $ bts groupby trades.parquet --by sym --col qty --ops sum,count,mean
+$ bts bars trades.parquet --ts ts --every 1m --price px --by sym,venue
 ```
 
 Real output of each command on the synthetic sample is shown under [Sample data](#sample-data).
@@ -218,7 +220,8 @@ as the CLI does:
 | `bars(t, BarsOptions)` | OHLCV bars; `parse_every`, `bucket_start` |
 | `rolling(t, RollingOptions)` | rolling windows; kernel `rolling_segments(values, segments, w, min_periods, op)` |
 | `group_by(t, GroupByOptions)` | hash group-by (`AggOp`, `parse_agg_ops`) |
-| `KeyIndex.build` / `probe` / `sorted_groups` / `key_column` | key interning into dense group ids |
+| `KeyIndex.build` / `probe` / `sorted_groups` / `key_column` | one key column interned into dense group ids |
+| `MultiKeyIndex.build` / `probe` / `sorted_groups` / `key_columns` / `describe`, `key_names` | composite (multi-column) keys; every `by` option takes `"sym,venue"` |
 | `first_unsorted`, `first_unsorted_in_groups`, `sort_permutation`, `Column.take`, `Column.take_or_null`, `Table.take`, `Table.sorted_by_time` | order checks, stable radix argsort, gathers |
 | `render_table` | aligned terminal table |
 | `parse_iso_timestamp`, `push_timestamp`, `push_f64` | value parsing/formatting |
@@ -239,7 +242,7 @@ Limits:
   roughly the decoded columns plus the result; see the benchmark tables).
 - Results are written as a terminal table, CSV, or Parquet (see [Parquet writing](#parquet-writing)).
 - At most 2^32 - 1 distinct keys (group ids are `u32`). Keys must be `i64`, timestamp, `str`, or
-  `bool`.
+  `bool`; a composite key (`--by a,b,c`) may mix them. Key column names cannot contain a comma.
 - `asof` times (and timestamp `--by` keys) of different units are upcast to the finer unit with
   checked multiplication; a value that overflows `i64` fails with the side, column, row and value.
   Timestamps never mix with plain `i64` times.
@@ -258,16 +261,32 @@ Ordering and ties (all deterministic):
   equal times, input order decides). Output is ordered by bucket, then key.
 - `rolling`: windows are by row position in input order (within the key); ties in time do not
   matter.
-- `groupby`, `bars --by`: keys are ordered as integers ascending or strings bytewise, the null key
-  last.
+- `groupby`, `bars --by`: keys are ordered as integers ascending, `false < true`, or strings
+  bytewise, the null key last. Composite keys are ordered lexicographically, column by column, a
+  null value last within its column.
 
 ## Time-series operations
 
-All four take `Int64`/`Timestamp` times, `Int64` or `Utf8` keys (also `Timestamp` keys), and
+All four take `Int64`/`Timestamp` times, `Int64`, `Timestamp`, `Utf8` or `Bool` keys, and
 `Float64` or `Int64` values. Keys are interned by one open-addressing hash table
 (`src/keys.blood`) that hashes and compares string keys as slices of `StringCol.bytes`, with no
-per-row allocation. Ordered outputs sort keys as integers ascending or strings bytewise, with the
-null key last.
+per-row allocation. Ordered outputs sort keys as integers ascending, `false < true`, or strings
+bytewise, with the null key last.
+
+### Composite keys: `--by a,b,c`
+
+Every `--by` (and the `by` field of each options struct) takes one key column or a
+comma-separated list; the columns may mix `i64`, timestamp, `str` and `bool`. Output keeps one
+column per key column, with its name and type. `MultiKeyIndex` interns each key column on its own
+(the single-key path above), then folds the per-column group ids left to right: the id pair
+`(a, b)` maps to a new dense id through a flat `groups(a) × groups(b)` table when that is at most
+about one slot per row (only distinct pairs are hashed), otherwise through the integer hash path on
+the packed `a << 32 | b`. Nothing is allocated per row; a single key column skips the fold, so
+`--by sym` runs exactly as before. Null semantics per column: with grouping (`groupby`, `bars`,
+`rolling`) a null is one more value of its column, so `(null, X)` and `(null, Y)` are different
+keys; in `asof` a row with a null in any key column never matches. Composite groups are ordered
+lexicographically (stable radix sorts of each column's key rank, last column first), and
+unsorted-input errors name the key as `(AAPL, XNAS)`.
 
 ### Sorted input: detect, reject, or `--sort`
 
@@ -550,6 +569,11 @@ bare loop). Blood release builds also retain bounds and overflow checks that the
   bool keys, `--delimiter` parsing, Snappy compressor and Thrift writer round trips, and
   `write_parquet` → `decode_parquet` round trips for every type, null pattern, codec, empty/one-row
   tables and multiple row groups.
+- Phase 1B (`src/multikey_tests.blood`) adds composite-key tests: mixed str/i64/bool/timestamp
+  keys with nulls, first-appearance ids, lexicographic order with nulls last, single-key parity
+  with `KeyIndex`, probes of absent combinations, the hashed fold against brute force, and
+  `groupby`/`bars`/`rolling`/`asof` with two key columns (including per-key order errors naming
+  `(A, 1)` and a mixed-unit timestamp key).
 - `tests/test_io.py` (23 tests) also covers `-o /dev/null`/FIFO/`-`, every Parquet integer/float/
   date/bool type from three writers, UINT64 overflow, stdin input for every command, delimiters and
   `.tsv`, and the Parquet writer read back exactly by pyarrow, Polars and DuckDB (including 0 rows,
@@ -561,7 +585,10 @@ bare loop). Blood release builds also retain bounds and overflow checks that the
   int/float prices and volumes), rolling sum/mean/min/max with and without keys (`min_periods`,
   windows up to N + 10), group-by on int and string keys, unsorted rejection and `--sort`, plus
   CLI help/usage/exit-code checks, as-of across all 12 mixed timestamp-unit pairs, and every op's
-  Parquet output (`-o x.parquet`) read by Polars and DuckDB.
+  Parquet output (`-o x.parquet`) read by Polars and DuckDB. `test_multikey` runs as-of, bars,
+  rolling and group-by on 2-3 key columns mixing str/i64/bool (and timestamp in Parquet) with
+  nulls, interleaved and grouped layouts, unsorted input with `--sort`, checked against DuckDB
+  (`GROUP BY`/`PARTITION BY`/`ASOF JOIN` on every key column) and Polars (`by=[...]`/`.over([...])`).
 
 ## Layout
 
@@ -569,7 +596,7 @@ bare loop). Blood release builds also retain bounds and overflow checks that the
 workspace.blood        workspace: the root package `bts` + bench/inmem/blood
 package.blood          package `bts`, entry `bts.main`
 src/main.blood         CLI (info, head, asof, bars, rolling, groupby)
-src/keys.blood         KeyIndex: hash interning of i64/str keys into dense group ids
+src/keys.blood         KeyIndex / MultiKeyIndex: hash interning of single and composite keys
 src/reorder.blood      order checks, stable radix argsort, Column/Table gathers
 src/asof.blood         backward as-of join
 src/bars.blood         time buckets and OHLCV bars

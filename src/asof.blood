@@ -16,7 +16,8 @@ pub struct AsofOptions {
     pub on: str
     /// Right time column; empty means the same name as `on`.
     pub right_on: str = ""
-    /// Key column present on both sides (`Int64`, `Timestamp`, or `Utf8`); empty for none.
+    /// Key column(s) present on both sides (`Int64`, `Timestamp`, `Utf8`, or `Bool`),
+    /// comma-separated for a composite key (`"sym,venue"`); empty for none.
     pub by: str = ""
     /// Left columns to return, in order; empty returns every left column.
     pub left_cols: Vec<str> = []
@@ -239,12 +240,13 @@ pub fn asof_join(move left: Table, move right: Table, opts: AsofOptions) -> Tabl
     let right_on: str = if opts.right_on.is_empty() { opts.on.clone() } else { opts.right_on.clone() }
     // Timestamps of different units are compared in the finer unit (checked scaling).
     unify_time_units(mut left, opts.on, "left", mut right, right_on, "right")?
-    if !opts.by.is_empty() {
-        unify_time_units(mut left, opts.by, "left", mut right, opts.by, "right")?
+    let keys: Vec<str> = key_names(opts.by)?
+    for kn in keys {
+        unify_time_units(mut left, kn, "left", mut right, kn, "right")?
     }
     check_time_types(left.col(opts.on)?, right.col(right_on)?)?
     let no_groups: Vec<u32> = []
-    let idx: Vec<i64> = if opts.by.is_empty() {
+    let idx: Vec<i64> = if keys.is_empty() {
         if unsorted_row(left, opts.on)? is .Some(row) {
             if !opts.sort {
                 fail unsorted_error("left", left.col(opts.on)?, row, no_groups, "")
@@ -261,26 +263,26 @@ pub fn asof_join(move left: Table, move right: Table, opts: AsofOptions) -> Tabl
         let rc = right.col(right_on)?
         asof_indices(time_values(lc)?.view_of(), lc.validity, time_values(rc)?.view_of(), rc.validity)
     } else {
-        let rg = KeyIndex.build(right.col(opts.by)?, false)?
+        let rg = MultiKeyIndex.build(right, keys, false)?
         let groups: u64 = rg.index.len()
         let rbad: Option<u64> = unsorted_row_in_groups(right, right_on, rg.gids, groups)?
         if rbad is .Some(row) {
             if !opts.sort {
-                let key: str = rg.index.describe(right.col(opts.by)?, rg.gids[row])
+                let key: str = rg.index.describe(right, rg.gids[row])?
                 fail unsorted_error("right", right.col(right_on)?, row, rg.gids, key)
             }
             right = Table.sorted_by_time(move right, right_on)?
-            rg = KeyIndex.build(right.col(opts.by)?, false)?
+            rg = MultiKeyIndex.build(right, keys, false)?
         }
-        let lg: Vec<u32> = rg.index.probe(right.col(opts.by)?, left.col(opts.by)?)?
+        let lg: Vec<u32> = rg.index.probe(right, left)?
         let lbad: Option<u64> = unsorted_row_in_groups(left, opts.on, lg, groups)?
         if lbad is .Some(row) {
             if !opts.sort {
-                let key: str = rg.index.describe(right.col(opts.by)?, lg[row])
+                let key: str = rg.index.describe(right, lg[row])?
                 fail unsorted_error("left", left.col(opts.on)?, row, lg, key)
             }
             left = Table.sorted_by_time(move left, opts.on)?
-            lg = rg.index.probe(right.col(opts.by)?, left.col(opts.by)?)?
+            lg = rg.index.probe(right, left)?
         }
         let lc = left.col(opts.on)?
         let rc = right.col(right_on)?
@@ -296,7 +298,7 @@ pub fn asof_join(move left: Table, move right: Table, opts: AsofOptions) -> Tabl
     let rnames: Vec<str> = if opts.right_cols.is_empty() {
         let all: Vec<str> = Vec.new()
         for nm in move right.names() {
-            if nm != opts.by {
+            if !keys.contains(nm) {
                 all.push(nm)
             }
         }

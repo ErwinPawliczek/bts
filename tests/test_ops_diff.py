@@ -39,7 +39,7 @@ from test_io import BTS, ROOT, ensure_built, iso, parse_csv_exact, same_float  #
 
 BASE_US = 1_704_067_200_000_000  # 2024-01-01T00:00:00Z
 SIZES = [0, 1, 2, 7, 60, 400, 2500]
-KINDS = {"ts": pa.timestamp("us"), "i64": pa.int64(), "f64": pa.float64(), "str": pa.string()}
+KINDS = {"ts": pa.timestamp("us"), "i64": pa.int64(), "f64": pa.float64(), "str": pa.string(), "bool": pa.bool_()}
 STATS = {"cases": 0, "cells": 0}
 
 
@@ -68,10 +68,25 @@ class Data:
         return self.take(perm)
 
 
+def kl(by):
+    """Key column names of a `by` argument: False/None -> [], True -> ["k"], a list as is."""
+    if by is True:
+        return ["k"]
+    return list(by) if by else []
+
+
+def key_tuples(data, by):
+    """Per row: the tuple of key values (`(0,)` for every row without keys)."""
+    ks = kl(by)
+    if not ks:
+        return [(0,)] * len(data)
+    return list(zip(*[data.v(k) for k in ks]))
+
+
 def out_of_order(data, by):
     """Whether non-null times decrease (within a key when `by`, null keys forming one key)."""
     last = {}
-    keys = data.v("k") if by else [0] * len(data)
+    keys = key_tuples(data, by)
     for t, k in zip(data.v("ts"), keys):
         if t is None:
             continue
@@ -136,6 +151,51 @@ def gen_series(rnd, n, *, key_kind=None, keys=None, p_null_ts=0.0, p_null_key=0.
     return Data(cols)
 
 
+def mk_pool(rnd, kind):
+    """A few distinct key values of `kind` (str, i64, ts, bool)."""
+    m = rnd.randint(1, 4)
+    if kind == "bool":
+        return [False, True]
+    if kind == "ts":
+        return sorted({BASE_US + rnd.randrange(-3, 4) * 86_400_000_000 + rnd.randrange(3) for _ in range(m)})
+    if kind == "str":
+        return sorted({f"V{rnd.randrange(30)}" for _ in range(m)})
+    return sorted({rnd.randrange(-20, 20) for _ in range(m)})
+
+
+def mk_kinds(rnd, fmt):
+    """Kinds of 2-3 key columns (CSV has no timestamp keys: only --ts/--on columns parse as times)."""
+    allowed = ["str", "i64", "bool"] + (["ts"] if fmt == "parquet" else [])
+    return [rnd.choice(allowed) for _ in range(rnd.choice([2, 2, 3]))]
+
+
+def null_last(v):
+    return (v is None, v if v is not None else 0)
+
+
+def gen_multi(rnd, n, kinds, *, pools=None, p_null_key=0.05, layout="interleaved", start=BASE_US,
+              max_step=3_000_000, p_dup=0.2, p_null_ts=0.0, **kw):
+    """`gen_series` plus composite key columns k0, k1, ... of `kinds`; sorted by time globally,
+    or (layout='grouped') only within each composite key. Returns (data, key names)."""
+    data = gen_series(rnd, n, start=start, max_step=max_step, p_dup=p_dup, **kw)
+    names = [f"k{i}" for i in range(len(kinds))]
+    pools = pools or [mk_pool(rnd, k) for k in kinds]
+    for name, kind, pool in zip(names, kinds, pools):
+        data.cols[name] = (kind, [None if rnd.random() < p_null_key else rnd.choice(pool) for _ in range(n)])
+    if layout == "grouped":
+        keys = key_tuples(data, names)
+        order = sorted(range(n), key=lambda i: (tuple(null_last(v) for v in keys[i]), i))
+        data = data.take(order)
+        per, ts = {}, []
+        for key in key_tuples(data, names):
+            per[key] = per.get(key, start - rnd.randint(0, 10_000_000)) + (0 if rnd.random() < p_dup else rnd.randint(1, max_step))
+            ts.append(per[key])
+        data.cols["ts"] = ("ts", ts)
+    if p_null_ts:
+        data.cols["ts"] = ("ts", [None if rnd.random() < p_null_ts else t for t in data.v("ts")])
+    return data, names
+
+
 def write_parquet(data, path, rnd):
     arrays = {name: pa.array(vals, type=KINDS[kind]) for name, (kind, vals) in data.cols.items()}
     tbl = pa.table(arrays)
@@ -167,7 +227,7 @@ def csv_safe(data):
     """CSV infers types from values: give every non-str column at least one value."""
     for name, (kind, vals) in data.cols.items():
         if vals and all(v is None for v in vals) and kind != "str":
-            vals[0] = {"ts": BASE_US, "i64": 1, "f64": 1.5}[kind]
+            vals[0] = {"ts": BASE_US, "i64": 1, "f64": 1.5, "bool": True}[kind]
     return data
 
 
@@ -222,6 +282,8 @@ def check_cell(got, want, kind, ctx, approx=False, scale=1.0):
         assert got == iso(want, "us"), f"{ctx}: got {got!r}, want {iso(want, 'us')!r}"
     elif kind == "i64":
         assert got == str(int(want)), f"{ctx}: got {got!r}, want {want!r}"
+    elif kind == "bool":
+        assert got == ("true" if want else "false"), f"{ctx}: got {got!r}, want {want!r}"
     elif kind == "f64":
         g = float(got)
         ok = close(g, float(want), scale) if approx else same_float(g, float(want))
@@ -288,18 +350,18 @@ def sql(query, **tables):
 def asof_ref(left, right, by):
     """Per left row: index of the last right row (input order) with ts <= left ts and same key."""
     buckets = {}
-    rts, rk = right.v("ts"), right.v("k") if by else None
+    rts, rk = right.v("ts"), key_tuples(right, by)
     for j, t in enumerate(rts):
-        if t is None or (by and rk[j] is None):
+        if t is None or None in rk[j]:
             continue
-        b = buckets.setdefault(rk[j] if by else 0, ([], []))
+        b = buckets.setdefault(rk[j], ([], []))
         b[0].append(t)
         b[1].append(j)
     out = []
-    lts, lk = left.v("ts"), left.v("k") if by else None
+    lts, lk = left.v("ts"), key_tuples(left, by)
     for i, t in enumerate(lts):
-        key = lk[i] if by else 0
-        if t is None or key is None or key not in buckets:
+        key = lk[i]
+        if t is None or None in key or key not in buckets:
             out.append(-1)
             continue
         ts_list, rows = buckets[key]
@@ -310,25 +372,26 @@ def asof_ref(left, right, by):
 
 def asof_crosscheck(left, right, by, ref):
     """Cross-check the reference against Polars and (unique right times) DuckDB."""
+    ks = kl(by)
     lts, rts = left.v("ts"), right.v("ts")
-    if any(t is None for t in lts + rts) or (by and any(k is None for k in left.v("k") + right.v("k"))):
+    if any(t is None for t in lts + rts) or any(None in k for k in key_tuples(left, by) + key_tuples(right, by)):
         return
     if len(left) == 0 or len(right) == 0:
         return
-    lp = pl.DataFrame({"ts": lts, "lrn": list(range(len(left))), **({"k": left.v("k")} if by else {})})
-    rp = pl.DataFrame({"ts": rts, "rrn": list(range(len(right))), **({"k": right.v("k")} if by else {})})
-    if by:
-        lp = lp.sort("k", "ts", maintain_order=True)
-        rp = rp.sort("k", "ts", maintain_order=True)
+    lp = pl.DataFrame({"ts": lts, "lrn": list(range(len(left))), **{k: left.v(k) for k in ks}})
+    rp = pl.DataFrame({"ts": rts, "rrn": list(range(len(right))), **{k: right.v(k) for k in ks}})
+    if ks:
+        lp = lp.sort(*ks, "ts", maintain_order=True)
+        rp = rp.sort(*ks, "ts", maintain_order=True)
     import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        j = lp.join_asof(rp, on="ts", by="k" if by else None, strategy="backward")
+        j = lp.join_asof(rp, on="ts", by=ks or None, strategy="backward")
     got = {r["lrn"]: (-1 if r["rrn"] is None else r["rrn"]) for r in j.iter_rows(named=True)}
     assert [got[i] for i in range(len(left))] == ref, "reference disagrees with polars join_asof"
-    keys = right.v("k") if by else [0] * len(right)
+    keys = key_tuples(right, by)
     if len(set(zip(keys, rts))) == len(rts):
-        on = "l.k = r.k AND l.ts >= r.ts" if by else "l.ts >= r.ts"
+        on = " AND ".join([f"l.{k} = r.{k}" for k in ks] + ["l.ts >= r.ts"])
         rows = sql(f"SELECT l.rn, r.rn FROM l ASOF LEFT JOIN r ON {on} ORDER BY l.rn",
                    l=arrow_of(left), r=arrow_of(right))
         assert [(-1 if r is None else r) for _, r in rows] == ref, "reference disagrees with duckdb ASOF"
@@ -338,7 +401,7 @@ def expect_asof(left, right, by, ref):
     exp = [(name, kind, vals) for name, (kind, vals) in left.cols.items()]
     used = set(left.cols)
     for name, (kind, vals) in right.cols.items():
-        if by and name == "k":
+        if name in kl(by):
             continue
         out = name
         while out in used:
@@ -348,14 +411,31 @@ def expect_asof(left, right, by, ref):
     return exp
 
 
-def asof_case(files, rnd, fmt, by, layout, ctx):
+def asof_pair(rnd, fmt, by, layout, nl, nr, *, p_dup_left=0.1, p_dup_right=0.4):
+    """Left and right series for asof (key layouts as `gen_series`/`gen_multi`); `by` False, True
+    or "multi". The left side has a key value the right side lacks. Returns (left, right, by)."""
+    p = dict(p_null_ts=rnd.choice([0, 0.05]), p_null_key=rnd.choice([0, 0.05]), layout=layout)
+    if by == "multi":
+        kinds = mk_kinds(rnd, fmt)
+        pools = [mk_pool(rnd, k) for k in kinds]
+        rpools = [list(pl_) for pl_ in pools]
+        j = rnd.randrange(len(kinds))
+        if len(rpools[j]) > 1:
+            rpools[j] = rpools[j][:-1]
+        left, names = gen_multi(rnd, nl, kinds, pools=pools, p_dup=p_dup_left, **p)
+        right, _ = gen_multi(rnd, nr, kinds, pools=rpools, p_dup=p_dup_right, start=BASE_US - 5_000_000, **p)
+        return left, right, names
     kk = rnd.choice(["str", "i64"]) if by else None
     keys = sorted(set(key_pool(rnd, kk, rnd.randint(2, 6))), key=str) if by else None
     rkeys = keys[: max(1, len(keys) - 1)] if by else None  # left has a key the right lacks
+    left = gen_series(rnd, nl, key_kind=kk, keys=keys, p_dup=p_dup_left, **p)
+    right = gen_series(rnd, nr, key_kind=kk, keys=rkeys, p_dup=p_dup_right, start=BASE_US - 5_000_000, **p)
+    return left, right, by
+
+
+def asof_case(files, rnd, fmt, by, layout, ctx):
     nl, nr = rnd.choice(SIZES), rnd.choice(SIZES)
-    p = dict(p_null_ts=rnd.choice([0, 0.05]), p_null_key=rnd.choice([0, 0.05]), layout=layout)
-    left = gen_series(rnd, nl, key_kind=kk, keys=keys, p_dup=0.1, **p)
-    right = gen_series(rnd, nr, key_kind=kk, keys=rkeys, p_dup=0.4, start=BASE_US - 5_000_000, **p)
+    left, right, by = asof_pair(rnd, fmt, by, layout, nl, nr)
     right.cols["v"] = ("f64", [rnd.randint(0, 9999) / 4 for _ in range(nr)])
     if fmt == "csv":
         csv_safe(left)
@@ -364,7 +444,7 @@ def asof_case(files, rnd, fmt, by, layout, ctx):
     rf, _ = files.write(right, fmt, rnd)
     ref = asof_ref(left, right, by)
     asof_crosscheck(left, right, by, ref)
-    args = ["asof", lf, rf, "--on", "ts"] + (["--by", "k"] if by else [])
+    args = ["asof", lf, rf, "--on", "ts"] + (["--by", ",".join(kl(by))] if by else [])
     header, body = bts_rows(*args)
     check_table(header, body, expect_asof(left, right, by, ref), ctx)
 
@@ -531,24 +611,26 @@ EVERY = {"1s": 1_000_000, "250ms": 250_000, "1m": 60_000_000, "7777": 7777, "1h"
 
 
 def bars_oracles(data, by, w, has_vol, int_price, int_vol):
+    ks = kl(by)
     t = arrow_of(data)
     px = "CAST(x AS DOUBLE)"
     valid = f"x IS NOT NULL AND NOT isnan({px})"
     vvalid = "vol IS NOT NULL" + ("" if int_vol else " AND NOT isnan(vol)")
-    kcol = ", k" if by else ""
+    kcol = "".join(f", {k}" for k in ks)
+    korder = "".join(f", {k} NULLS LAST" for k in ks)
     vol = f", sum(vol) FILTER (WHERE {vvalid})" if has_vol else ""
     q = f"""
         SELECT b{kcol}, arg_min({px}, rn) FILTER (WHERE {valid}), max({px}) FILTER (WHERE {valid}),
                min({px}) FILTER (WHERE {valid}), arg_max({px}, rn) FILTER (WHERE {valid}){vol}, count(*)
         FROM (SELECT *, ts - (((ts % {w}) + {w}) % {w}) AS b FROM t WHERE ts IS NOT NULL)
-        GROUP BY b{kcol} ORDER BY b{kcol} NULLS LAST"""
+        GROUP BY b{kcol} ORDER BY b{korder}"""
     duck = sql(q, t=t)
     # Polars cross-check.
     df = pl.from_arrow(t).filter(pl.col("ts").is_not_null())
     df = df.with_columns(b=pl.col("ts") - ((pl.col("ts") % w) + w) % w, xf=pl.col("x").cast(pl.Float64))
     ok = pl.col("xf").is_not_null() & pl.col("xf").is_not_nan()
     vok = pl.col("vol").is_not_null() if int_vol else (pl.col("vol").is_not_null() & pl.col("vol").is_not_nan())
-    keys = ["b", "k"] if by else ["b"]
+    keys = ["b"] + ks
     aggs = [pl.col("xf").filter(ok).first().alias("o"), pl.col("xf").filter(ok).max().alias("h"),
             pl.col("xf").filter(ok).min().alias("l"), pl.col("xf").filter(ok).last().alias("c"),
             pl.col("vol").filter(vok).sum().alias("v"), pl.col("vol").filter(vok).count().alias("vn"),
@@ -556,7 +638,7 @@ def bars_oracles(data, by, w, has_vol, int_price, int_vol):
     g = df.group_by(keys, maintain_order=True).agg(aggs).sort(keys, nulls_last=True)
     polars_rows = []
     for r in g.iter_rows(named=True):
-        row = [r["b"]] + ([r["k"]] if by else []) + [r["o"], r["h"], r["l"], r["c"]]
+        row = [r["b"]] + [r[k] for k in ks] + [r["o"], r["h"], r["l"], r["c"]]
         if has_vol:
             row.append(r["v"] if r["vn"] > 0 else None)
         row.append(r["n"])
@@ -567,15 +649,24 @@ def bars_oracles(data, by, w, has_vol, int_price, int_vol):
     return duck
 
 
-def bars_case(files, rnd, fmt, by, ctx, *, sort_shuffle=False):
+def keyed_series(rnd, fmt, by, n, **kw):
+    """`gen_series` with one key column `k` (by True), none (False), or 2-3 mixed-type key
+    columns (by "multi"). Returns (data, by) with `by` a bool or the key names."""
+    if by == "multi":
+        return gen_multi(rnd, n, mk_kinds(rnd, fmt), **kw)
     kk = rnd.choice(["str", "i64"]) if by else None
+    return gen_series(rnd, n, key_kind=kk, **kw), by
+
+
+def bars_case(files, rnd, fmt, by, ctx, *, sort_shuffle=False):
     int_price = rnd.random() < 0.25
     int_vol = rnd.random() < 0.5
     start = rnd.choice([BASE_US, -86_400_000_000 * 3 - 123_457])  # include pre-epoch times
-    data = gen_series(rnd, rnd.choice(SIZES), key_kind=kk, p_null_ts=rnd.choice([0, 0.05]),
-                      p_null_key=0.05, p_null_x=0.1, p_nan=0.1, start=start,
-                      layout=rnd.choice(["interleaved", "grouped"]), int_price=int_price, int_vol=int_vol,
-                      max_step=rnd.choice([20_000, 3_000_000]))
+    data, by = keyed_series(rnd, fmt, by, rnd.choice(SIZES), p_null_ts=rnd.choice([0, 0.05]),
+                            p_null_key=0.05, p_null_x=0.1, p_nan=0.1, start=start,
+                            layout=rnd.choice(["interleaved", "grouped"]), int_price=int_price, int_vol=int_vol,
+                            max_step=rnd.choice([20_000, 3_000_000]))
+    ks = kl(by)
     if fmt == "csv":
         csv_safe(data)
     every = rnd.choice(list(EVERY))
@@ -590,7 +681,7 @@ def bars_case(files, rnd, fmt, by, ctx, *, sort_shuffle=False):
     f, _ = files.write(src, fmt, rnd)
     args = ["bars", f, "--ts", "ts", "--every", every, "--price", "x"]
     args += ["--volume", "vol"] if has_vol else []
-    args += ["--by", "k"] if by else []
+    args += ["--by", ",".join(ks)] if ks else []
     if sort_shuffle and out_of_order(src, by):
         p = bts(*args, ok=False)
         assert p.returncode == 1 and "input is not sorted by 'ts'" in p.stderr.decode(), p.stderr.decode()
@@ -598,12 +689,12 @@ def bars_case(files, rnd, fmt, by, ctx, *, sort_shuffle=False):
         args.append("--sort")
     header, body = bts_rows(*args)
     duck = bars_oracles(data, by, w, has_vol, int_price, int_vol)
-    cols = list(zip(*duck)) if duck else [[] for _ in range(7 + by + has_vol)]
+    cols = list(zip(*duck)) if duck else [[] for _ in range(7 + len(ks) + has_vol)]
     exp = [("bucket", "ts", list(cols[0]))]
     c = 1
-    if by:
-        exp.append(("k", kk, list(cols[1])))
-        c = 2
+    for k in ks:
+        exp.append((k, data.cols[k][0], list(cols[c])))
+        c += 1
     for name in ["open", "high", "low", "close"]:
         exp.append((name, "f64", list(cols[c])))
         c += 1
@@ -634,8 +725,9 @@ def test_bars_unsorted(files, seeds):
 # ------------------------------------------------------------------------------------------------
 
 def rolling_oracles(data, by, w, mp, int_x):
+    ks = kl(by)
     t = arrow_of(data, nan_as_null=True)
-    part = "PARTITION BY k " if by else ""
+    part = f"PARTITION BY {', '.join(ks)} " if ks else ""
     xv = "CAST(x AS DOUBLE)"
     q = f"""
         SELECT CASE WHEN count(xv) OVER win >= {mp} THEN sum(xv) OVER win END,
@@ -649,7 +741,7 @@ def rolling_oracles(data, by, w, mp, int_x):
     df = pl.from_arrow(t).with_columns(xf=pl.col("x").cast(pl.Float64))
 
     def roll(e):
-        return e.over("k") if by else e
+        return e.over(ks) if ks else e
 
     p = df.select(
         roll(pl.col("xf").rolling_sum(window_size=w, min_samples=mp)).alias("s"),
@@ -665,11 +757,10 @@ def rolling_oracles(data, by, w, mp, int_x):
 
 
 def rolling_case(files, rnd, fmt, by, ctx, *, shuffle=False):
-    kk = rnd.choice(["str", "i64"]) if by else None
     n = rnd.choice(SIZES)
     int_x = rnd.random() < 0.2
-    data = gen_series(rnd, n, key_kind=kk, p_null_key=0.05, p_null_x=rnd.choice([0, 0.1]),
-                      p_nan=rnd.choice([0, 0.1]), int_price=int_x, layout=rnd.choice(["interleaved", "grouped"]))
+    data, by = keyed_series(rnd, fmt, by, n, p_null_key=0.05, p_null_x=rnd.choice([0, 0.1]),
+                            p_nan=rnd.choice([0, 0.1]), int_price=int_x, layout=rnd.choice(["interleaved", "grouped"]))
     if fmt == "csv":
         csv_safe(data)
     w = rnd.choice([1, 2, 3, 10, 64, n + 10])
@@ -686,7 +777,7 @@ def rolling_case(files, rnd, fmt, by, ctx, *, shuffle=False):
         data = src.sorted_by_ts() if out_of_order(src, by) else src
     f, _ = files.write(src, fmt, rnd)
     args = ["rolling", f, "--col", "x", "--window", w, "--ops", ",".join(ops), "--keep", "tag,x"]
-    args += ["--by", "k"] if by else []
+    args += ["--by", ",".join(kl(by))] if by else []
     args += ["--ts", "ts"] if use_ts else []
     args += ["--min-periods", mp] if mp != 1 or rnd.random() < 0.3 else []
     if shuffle:
@@ -727,14 +818,19 @@ def test_rolling_unsorted_and_errors(files, seeds):
 # groupby
 # ------------------------------------------------------------------------------------------------
 
-def groupby_oracles(data, int_x):
+def groupby_oracles(data, int_x, ks=("k",)):
+    """Rows (keys..., sum, count, mean, min, max) per group in key order, nulls last."""
+    ks = list(ks)
+    nk = len(ks)
     t = arrow_of(data, nan_as_null=True)
-    duck = sql("SELECT k, sum(x), count(x), avg(x), min(x), max(x) FROM t GROUP BY k ORDER BY k NULLS LAST", t=t)
-    g = (pl.from_arrow(t).group_by("k")
+    kc = ", ".join(ks)
+    order = ", ".join(f"{k} NULLS LAST" for k in ks)
+    duck = sql(f"SELECT {kc}, sum(x), count(x), avg(x), min(x), max(x) FROM t GROUP BY {kc} ORDER BY {order}", t=t)
+    g = (pl.from_arrow(t).group_by(ks)
          .agg(pl.col("x").sum().alias("s"), pl.col("x").count().alias("c"), pl.col("x").mean().alias("m"),
               pl.col("x").min().alias("lo"), pl.col("x").max().alias("hi"))
-         .sort("k", nulls_last=True))
-    pr = [(r[0], r[1] if r[2] > 0 else None, r[2], r[3], r[4], r[5]) for r in g.iter_rows()]
+         .sort(ks, nulls_last=True))
+    pr = [(*r[:nk], r[nk] if r[nk + 1] > 0 else None, *r[nk + 1:]) for r in g.iter_rows()]
     assert len(pr) == len(duck), "duckdb and polars disagree on group count"
     for a, b in zip(duck, pr):
         assert equal_vals(list(a), list(b), approx=True), f"duckdb {a} != polars {b}"
@@ -766,6 +862,45 @@ def test_groupby(files, seeds):
                 exp = [("k", kk, list(cols[0]))] + [(f"x_{op}", kinds[op], list(res[op])) for op in ops]
                 check_table(header, body, exp, f"groupby seed={seed} fmt={fmt} key={kk} n={n}",
                             approx=("x_sum", "x_mean"), scale=1e6)
+
+
+def groupby_multi_case(files, rnd, fmt, ctx):
+    int_x = rnd.random() < 0.4
+    n = rnd.choice(SIZES + [5000])
+    data, ks = gen_multi(rnd, n, mk_kinds(rnd, fmt), p_null_key=rnd.choice([0, 0.05, 0.3]),
+                         p_null_x=rnd.choice([0, 0.1, 0.9]), p_nan=0.1, int_price=int_x)
+    if fmt == "csv":
+        csv_safe(data)
+    f, _ = files.write(data, fmt, rnd)
+    ops = ["sum", "count", "mean", "min", "max"]
+    rnd.shuffle(ops)
+    ops = ops[: rnd.randint(1, 5)]
+    header, body = bts_rows("groupby", f, "--by", ",".join(ks), "--col", "x", "--ops", ",".join(ops))
+    duck = groupby_oracles(data, int_x, ks)
+    nk = len(ks)
+    cols = list(zip(*duck)) if duck else [[]] * (nk + 5)
+    res = dict(zip(["sum", "count", "mean", "min", "max"], cols[nk:]))
+    vk = "i64" if int_x else "f64"
+    kinds = {"sum": vk, "count": "i64", "mean": "f64", "min": vk, "max": vk}
+    exp = [(k, data.cols[k][0], list(cols[j])) for j, k in enumerate(ks)]
+    exp += [(f"x_{op}", kinds[op], list(res[op])) for op in ops]
+    check_table(header, body, exp, f"{ctx} keys={[data.cols[k][0] for k in ks]} n={n}", approx=("x_sum", "x_mean"), scale=1e6)
+
+
+def test_multikey(files, seeds):
+    """Composite --by keys: 2-3 key columns mixing str/i64/timestamp/bool with nulls, in asof,
+    bars, rolling and groupby (sorted and unsorted inputs)."""
+    for seed in range(seeds):
+        for fmt in ["parquet", "csv"]:
+            rnd = random.Random(f"multikey-{seed}-{fmt}")
+            for layout in ["interleaved", "grouped"]:
+                asof_case(files, rnd, fmt, "multi", layout, f"asof multikey seed={seed} fmt={fmt} layout={layout}")
+            bars_case(files, rnd, fmt, "multi", f"bars multikey seed={seed} fmt={fmt}")
+            rolling_case(files, rnd, fmt, "multi", f"rolling multikey seed={seed} fmt={fmt}")
+            groupby_multi_case(files, rnd, fmt, f"groupby multikey seed={seed} fmt={fmt}")
+        rnd = random.Random(f"multikey-unsorted-{seed}")
+        bars_case(files, rnd, "parquet", "multi", f"bars multikey --sort seed={seed}", sort_shuffle=True)
+        rolling_case(files, rnd, "parquet", "multi", f"rolling multikey --sort seed={seed}", shuffle=True)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -857,7 +992,7 @@ def test_parquet_output(files, seeds):
 
 
 TESTS = [test_asof, test_asof_options_and_unsorted, test_asof_mixed_units, test_parquet_output, test_bars, test_bars_unsorted, test_rolling,
-         test_rolling_unsorted_and_errors, test_groupby, test_cli_help_usage_and_output]
+         test_rolling_unsorted_and_errors, test_groupby, test_multikey, test_cli_help_usage_and_output]
 
 
 def main():

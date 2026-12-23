@@ -1,0 +1,151 @@
+/// Tests for composite (multi-column) keys across the key index, group-by, bars, rolling, asof.
+namespace bts
+
+/// A table with a str key `s` (nulls), an i64 key `n`, a bool key `b` (nulls), and a value `x`.
+priv fn mixed_keys() -> Table fails { BtsError } {
+    Table.from_columns([
+        Column.from_strings("s", strings(["b", "a", "b", "a", "", "b", "a"])).with_validity(NullBitmap.from_flags([true, true, true, true, false, true, true]))?,
+        Column.from_i64("n", [2, 1, 2, 3, 1, 1, 1]),
+        bool_col("b", [true, false, true, true, false, false, false]).with_validity(NullBitmap.from_flags([true, true, true, true, true, true, false]))?,
+        Column.from_i64("x", [1, 2, 4, 8, 16, 32, 64]),
+    ])?
+}
+
+test "key names split commas trim blanks and reject duplicates" {
+    assert key_names("sym, venue,,x")? == ["sym", "venue", "x"]
+    assert key_names("")?.is_empty()
+    assert (try key_names("a,b,a")).is_err()
+}
+
+test "composite keys intern mixed types in first appearance order" {
+    let t = mixed_keys()?
+    let gr = MultiKeyIndex.build(t, ["s", "n"], true)?
+    // (b,2) (a,1) (b,2) (a,3) (null,1) (b,1) (a,1)
+    assert gr.gids == [0, 1, 0, 2, 3, 4, 1]
+    assert gr.index.len() == 5
+    let g3 = MultiKeyIndex.build(t, ["s", "n", "b"], true)?
+    // (a,1,false) and (a,1,null) differ in the bool column.
+    assert g3.gids == [0, 1, 0, 2, 3, 4, 5]
+}
+
+test "composite keys with many distinct pairs take the hashed fold and agree with brute force" {
+    // 400 x 400 part groups exceed the dense table bound, so pairs are hashed per row.
+    let n: u64 = 1200
+    let a: Vec<i64> = [(i % 400).to_i64() for i in 0..n]
+    let b: Vec<i64> = [((i * 7 + i / 400) % 400).to_i64() for i in 0..n]
+    let t = Table.from_columns([Column.from_i64("a", a.clone()), Column.from_i64("b", b.clone())])?
+    let gr = MultiKeyIndex.build(t, ["a", "b"], true)?
+    let ok: bool = true
+    for i in 0..n {
+        for j in 0..i {
+            let same_key: bool = a[i] == a[j] && b[i] == b[j]
+            if same_key != (gr.gids[i] == gr.gids[j]) {
+                ok = false
+            }
+        }
+    }
+    assert ok
+    let order = gr.index.sorted_groups(t)?
+    let cols = gr.index.key_columns(t, order)?
+    let prev: (i64, i64) = (-1, -1)
+    for r in 0..order.len() {
+        let cur: (i64, i64) = (time_values(cols[0])?[r], time_values(cols[1])?[r])
+        if cur.0 < prev.0 || (cur.0 == prev.0 && cur.1 <= prev.1) {
+            ok = false
+        }
+        prev = cur
+    }
+    assert ok
+}
+
+test "composite keys sort column by column with nulls last" {
+    let t = mixed_keys()?
+    let gr = MultiKeyIndex.build(t, ["s", "n", "b"], true)?
+    let order = gr.index.sorted_groups(t)?
+    let cols = gr.index.key_columns(t, order)?
+    assert cols.len() == 3
+    assert cols[0].name == "s" && cols[1].col_type() == .Int64 && cols[2].col_type() == .Bool
+    assert csv_text(Table.from_columns(move cols)?) == "s,n,b\na,1,false\na,1,\na,3,true\nb,1,false\nb,2,true\n,1,false\n"
+}
+
+test "single column composite keys match the key index" {
+    let t = mixed_keys()?
+    let mg = MultiKeyIndex.build(t, ["s"], true)?
+    let kg = KeyIndex.build(t.col("s")?, true)?
+    assert mg.gids == kg.gids
+    assert mg.index.sorted_groups(t)? == kg.index.sorted_groups(t.col("s")?)
+    assert mg.index.describe(t, mg.gids[4])? == "null"
+    assert mg.index.describe(t, mg.gids[0])? == "b"
+}
+
+test "composite probe misses absent combinations and nulls" {
+    let t = mixed_keys()?
+    let gr = MultiKeyIndex.build(t, ["s", "n"], false)?
+    // The null-key row 4 gets no group when nulls do not group.
+    assert gr.gids[4] == NO_GROUP
+    let p = Table.from_columns([
+        Column.from_strings("s", strings(["a", "a", "b", "z", ""])).with_validity(NullBitmap.from_flags([true, true, true, true, false]))?,
+        Column.from_i64("n", [3, 2, 1, 1, 1]),
+    ])?
+    let pg = gr.index.probe(t, p)?
+    assert pg == [gr.gids[3], NO_GROUP, gr.gids[5], NO_GROUP, NO_GROUP]
+    assert gr.index.describe(t, gr.gids[3])? == "(a, 3)"
+    let bad = Table.from_columns([Column.from_strings("s", strings(["a"])), Column.from_strings("n", strings(["3"]))])?
+    assert (try gr.index.probe(t, bad)).is_err()
+}
+
+test "group by two key columns" {
+    let t = mixed_keys()?
+    let out = group_by(t, GroupByOptions { by: "s,n", col: "x", ops: [AggOp.Sum, AggOp.Count] })?
+    assert csv_text(out) == "s,n,x_sum,x_count\na,1,66,2\na,3,8,1\nb,1,32,1\nb,2,5,2\n,1,16,1\n"
+    assert (try group_by(mixed_keys()?, GroupByOptions { by: "s,s", col: "x", ops: [AggOp.Sum] })).is_err()
+}
+
+test "bars by two key columns order by bucket then each key" {
+    let t = Table.from_columns([
+        Column.from_i64("t", [0, 1, 2, 3, 12, 13]),
+        Column.from_strings("sym", strings(["A", "B", "A", "A", "A", "B"])),
+        Column.from_i64("venue", [2, 1, 1, 2, 1, 1]),
+        Column.from_f64("px", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+    ])?
+    let out = bars(move t, BarsOptions { ts: "t", every: "10", price: "px", by: "sym,venue" })?
+    assert csv_text(out) == "bucket,sym,venue,open,high,low,close,count\n0,A,1,3.0,3.0,3.0,3.0,1\n0,A,2,1.0,4.0,1.0,4.0,2\n0,B,1,2.0,2.0,2.0,2.0,1\n10,A,1,5.0,5.0,5.0,5.0,1\n10,B,1,6.0,6.0,6.0,6.0,1\n"
+}
+
+test "bars by two keys check order per composite key" {
+    let t = Table.from_columns([
+        Column.from_i64("t", [5, 1, 0]),
+        Column.from_strings("sym", strings(["A", "A", "A"])),
+        Column.from_i64("venue", [1, 2, 1]),
+        Column.from_f64("px", [1.0, 2.0, 3.0]),
+    ])?
+    assert is_unsorted_err(try bars(move t, BarsOptions { ts: "t", every: "10", price: "px", by: "sym,venue" }), "within key (A, 1): row 2")
+}
+
+test "rolling by two key columns keeps windows inside each composite key" {
+    let t = Table.from_columns([
+        Column.from_strings("k", strings(["a", "a", "a", "a"])),
+        bool_col("f", [true, false, true, true]),
+        Column.from_f64("x", [1.0, 2.0, 4.0, 8.0]),
+    ])?
+    let out = rolling(move t, RollingOptions { col: "x", window: 2, ops: [RollOp.Sum], by: "k,f" })?
+    assert out.names() == ["k", "f", "x", "x_rolling_sum"]
+    assert csv_text(out) == "k,f,x,x_rolling_sum\na,true,1.0,1.0\na,false,2.0,2.0\na,true,4.0,5.0\na,true,8.0,12.0\n"
+}
+
+test "asof by two key columns with a timestamp key of mixed units" {
+    let left = Table.from_columns([
+        Column.from_i64("t", [10, 10, 10, 10]),
+        Column.from_strings("sym", strings(["A", "A", "B", "A"])).with_validity(NullBitmap.from_flags([true, true, true, false]))?,
+        Column.from_timestamps("day", [1, 2, 1, 1], .S),
+    ])?
+    let right = Table.from_columns([
+        Column.from_i64("t", [1, 2, 3, 4]),
+        Column.from_strings("sym", strings(["A", "B", "A", "A"])),
+        Column.from_timestamps("day", [1_000, 1_000, 2_000, 1_000], .Ms),
+        Column.from_f64("v", [1.5, 2.5, 3.5, 4.5]),
+    ])?
+    let out = asof_join(move left, move right, AsofOptions { on: "t", by: "sym,day" })?
+    assert out.names() == ["t", "sym", "day", "t_right", "v"]
+    assert csv_text(out) == "t,sym,day,t_right,v\n10,A,1970-01-01T00:00:01.000,4,4.5\n10,A,1970-01-01T00:00:02.000,3,3.5\n10,B,1970-01-01T00:00:01.000,2,2.5\n10,,1970-01-01T00:00:01.000,,\n"
+}

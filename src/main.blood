@@ -70,11 +70,11 @@ options:
 """
 
 priv const ASOF_HELP: str = """
-usage: bts asof LEFT RIGHT --on TS [--right-on TS] [--by KEY] [--left-cols c1,c2]
+usage: bts asof LEFT RIGHT --on TS [--right-on TS] [--by KEYS] [--left-cols c1,c2]
                 [--right-cols c1,c2] [--sort] [--format table|csv|parquet] [-o OUT] [CSV options]
 
 Backward as-of join: for every LEFT row, the last RIGHT row whose time is <= the left time
-(within the same KEY with --by). On duplicate right times the last such row wins. Rows with a
+(within the same key with --by). On duplicate right times the last such row wins. Rows with a
 null time or key, and keys absent from RIGHT, get null right columns. Output: the left columns,
 then the right columns (a name already used gets a '_right' suffix).
 
@@ -85,9 +85,10 @@ input stably by time first (the output then follows the sorted left order).
 options:
   --on TS          time column of LEFT (and of RIGHT unless --right-on)
   --right-on TS    time column of RIGHT
-  --by KEY         key column on both sides (i64 or str)
+  --by KEYS        key column(s) on both sides: one name or a comma-separated list
+                   (sym,venue) of i64, timestamp, str or bool columns
   --left-cols L    left columns to output, in order (default: all)
-  --right-cols R   right columns to output, in order (default: all except KEY)
+  --right-cols R   right columns to output, in order (default: all except KEYS)
   --sort           sort unsorted inputs stably by time instead of failing
   --format FMT     table (default), csv or parquet
   -o PATH          write to PATH: Parquet for *.parquet, else CSV (*.tsv: tabs); '-' is stdout
@@ -98,14 +99,14 @@ options:
 """
 
 priv const BARS_HELP: str = """
-usage: bts bars FILE --ts TS --every DUR --price PX [--volume VOL] [--by KEY] [--sort]
+usage: bts bars FILE --ts TS --every DUR --price PX [--volume VOL] [--by KEYS] [--sort]
                 [--format table|csv|parquet] [-o OUT] [CSV options]
 
 Time buckets with OHLCV bars. Each row with a non-null time goes to the bucket
-floor(ts / DUR) * DUR. Output columns: bucket, KEY (with --by), open, high, low, close,
+floor(ts / DUR) * DUR. Output columns: bucket, KEYS (with --by), open, high, low, close,
 volume (with --volume), count. open/close are the first/last non-null, non-NaN price in time
 order, high/low their max/min, volume the sum of non-null, non-NaN volumes, count every row.
-Rows are ordered by bucket, then key (null key last).
+Rows are ordered by bucket, then key (column by column, null last).
 
 options:
   --ts TS          time column (timestamp, or i64 with an integer --every)
@@ -113,7 +114,8 @@ options:
                    integer in the time column's own ticks
   --price PX       price column (f64 or i64)
   --volume VOL     volume column (f64 or i64)
-  --by KEY         key column (i64 or str): one bar series per key
+  --by KEYS        key column(s): one name or a comma-separated list (sym,venue) of i64,
+                   timestamp, str or bool columns; one bar series per distinct key
   --sort           sort unsorted input stably by time instead of failing
   --format FMT     table (default), csv or parquet
   -o PATH          write to PATH: Parquet for *.parquet, else CSV (*.tsv: tabs); '-' is stdout
@@ -124,11 +126,11 @@ options:
 """
 
 priv const ROLLING_HELP: str = """
-usage: bts rolling FILE --col X --window W --ops sum,mean,min,max [--by KEY] [--ts TS]
+usage: bts rolling FILE --col X --window W --ops sum,mean,min,max [--by KEYS] [--ts TS]
                 [--sort] [--min-periods M] [--keep c1,c2] [--format table|csv|parquet] [-o OUT]
                 [CSV options]
 
-Rolling aggregates over the current row and the W - 1 rows before it (within the same KEY with
+Rolling aggregates over the current row and the W - 1 rows before it (within the same key with
 --by; rows keep their input order). Nulls and NaNs are skipped; a window with fewer than M valid
 values gives null. min/max use the van Herk-Gil-Werman block algorithm (O(N) for any W).
 Output: the kept columns, then X_rolling_<op> (f64) per op.
@@ -137,11 +139,12 @@ options:
   --col X          value column (f64 or i64)
   --window W       window length in rows (>= 1; may exceed the row count)
   --ops OPS        comma-separated: sum, mean, min, max
-  --by KEY         key column (i64 or str): windows never cross keys
+  --by KEYS        key column(s): one name or a comma-separated list (sym,venue) of i64,
+                   timestamp, str or bool columns; windows never cross keys
   --ts TS          time column: input must be sorted by it (within each key with --by)
   --sort           sort unsorted input stably by --ts instead of failing
   --min-periods M  minimum valid values per window (1..W, default 1)
-  --keep L         columns to copy into the output (default: TS, KEY, X)
+  --keep L         columns to copy into the output (default: TS, KEYS, X)
   --format FMT     table (default), csv or parquet
   -o PATH          write to PATH: Parquet for *.parquet, else CSV (*.tsv: tabs); '-' is stdout
   --compression C  Parquet page compression: snappy (default) or none
@@ -151,16 +154,18 @@ options:
 """
 
 priv const GROUPBY_HELP: str = """
-usage: bts groupby FILE --by KEY --col X --ops sum,count,mean,min,max [--format table|csv|parquet]
+usage: bts groupby FILE --by KEYS --col X --ops sum,count,mean,min,max [--format table|csv|parquet]
                    [-o OUT] [CSV options]
 
-Hash group-by. Null keys form their own group (listed last); other groups are sorted by key
-(i64 ascending, str bytewise). Null and NaN values are skipped: count is the number of remaining
-values (COUNT(X)), and a group with none has null sum/mean/min/max. Output: KEY, then X_<op> per
-op (sum/min/max keep X's type, mean is f64, count is i64).
+Hash group-by. Groups are sorted by key, column by column (i64/timestamp ascending, false <
+true, str bytewise), a null key value last. Null and NaN values are skipped: count is the
+number of remaining values (COUNT(X)), and a group with none has null sum/mean/min/max.
+Output: the KEYS columns, then X_<op> per op (sum/min/max keep X's type, mean is f64, count
+is i64).
 
 options:
-  --by KEY         key column (i64, timestamp or str)
+  --by KEYS        key column(s): one name or a comma-separated list (sym,venue) of i64,
+                   timestamp, str or bool columns
   --col X          value column (f64 or i64)
   --ops OPS        comma-separated: sum, count, mean, min, max
   --format FMT     table (default), csv or parquet
@@ -512,6 +517,13 @@ priv fn add_unique(mut v: Vec<str>, name: str) {
     }
 }
 
+/// Append every key column of the `--by` list `by` (see [[key_names]]).
+priv fn add_keys(mut v: Vec<str>, by: str) fails { BtsError } {
+    for k in key_names(by)? {
+        add_unique(mut v, k)
+    }
+}
+
 priv fn emit(out: [u8]) needs { std.sys.Stdio } fails { BtsError } {
     let _ = std.sys.Stdio.write_out_or_broken_pipe(out) catch {
         std.sys.IoError { .. } => fail BtsError.Io { path: "<stdout>", msg: "write failed" },
@@ -710,7 +722,7 @@ priv fn cmd_asof(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
             add_unique(mut lload, c)
         }
         add_unique(mut lload, on)
-        add_unique(mut lload, by)
+        add_keys(mut lload, by)?
     }
     let rload: Vec<str> = []
     if !right_cols.is_empty() {
@@ -718,7 +730,7 @@ priv fn cmd_asof(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
             add_unique(mut rload, c)
         }
         add_unique(mut rload, right_on)
-        add_unique(mut rload, by)
+        add_keys(mut rload, by)?
     }
     let left = load_file(a.operands[0], io, lload, [on.clone()], .None)?
     let right = load_file(a.operands[1], io, rload, [right_on.clone()], .None)?
@@ -747,7 +759,7 @@ priv fn cmd_bars(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
     }
     let load: Vec<str> = []
     add_unique(mut load, opts.ts)
-    add_unique(mut load, opts.by)
+    add_keys(mut load, opts.by)?
     add_unique(mut load, opts.price)
     add_unique(mut load, opts.volume)
     let t = empty_as_numeric(load_file(a.operands[0], io, load, [opts.ts.clone()], .None)?, [opts.price.clone(), opts.volume.clone()])
@@ -787,7 +799,7 @@ priv fn cmd_rolling(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsErro
         add_unique(mut load, c)
     }
     add_unique(mut load, opts.ts)
-    add_unique(mut load, opts.by)
+    add_keys(mut load, opts.by)?
     add_unique(mut load, opts.col)
     let ts_cols: Vec<str> = if opts.ts.is_empty() { [] } else { [opts.ts.clone()] }
     let t = empty_as_numeric(load_file(a.operands[0], io, load, ts_cols, .None)?, [opts.col.clone()])
@@ -804,7 +816,7 @@ priv fn cmd_groupby(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsErro
         ops: parse_agg_ops(required(a, "--ops")?)?,
     }
     let load: Vec<str> = []
-    add_unique(mut load, opts.by)
+    add_keys(mut load, opts.by)?
     add_unique(mut load, opts.col)
     let no_ts: Vec<str> = []
     let t = empty_as_numeric(load_file(a.operands[0], io, load, no_ts, .None)?, [opts.col.clone()])

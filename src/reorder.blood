@@ -155,6 +155,36 @@ pub fn unsorted_error(side: str, c: Column, row: u64, gids: [u32], key_text: str
     }
 }
 
+/// Check that the non-null times `t[ts]` never decrease (within each key of the key columns
+/// `keys` when given; null keys form one key). Out-of-order input fails with
+/// [[unsorted_error]], or with `sort` is stably sorted by time first. Returns the (possibly
+/// reordered) table and, with keys, its grouping (null keys grouped).
+pub fn order_by_time(move t: Table, ts: str, keys: [str], sort: bool) -> (Table, Option<MultiGrouping>) fails { BtsError } {
+    let no_groups: Vec<u32> = []
+    let grouping: Option<MultiGrouping> = if keys.is_empty() { .None } else { .Some(MultiKeyIndex.build(t, keys, true)?) }
+    let bad: Option<u64> = {
+        let c = t.col(ts)?
+        match grouping {
+            .Some(gr) => first_unsorted_in_groups(time_values(c)?.view_of(), c.validity, gr.gids, gr.index.len()),
+            .None => first_unsorted(time_values(c)?.view_of(), c.validity),
+        }
+    }
+    if bad is .Some(row) {
+        if !sort {
+            let e: BtsError = match grouping {
+                .Some(gr) => unsorted_error("input", t.col(ts)?, row, gr.gids, gr.index.describe(t, gr.gids[row])?),
+                .None => unsorted_error("input", t.col(ts)?, row, no_groups, ""),
+            }
+            fail e
+        }
+        t = Table.sorted_by_time(move t, ts)?
+        if !keys.is_empty() {
+            grouping = .Some(MultiKeyIndex.build(t, keys, true)?)
+        }
+    }
+    (t, grouping)
+}
+
 /// Stable ascending argsort of `v`: non-null rows by value (ties keep input order), then null
 /// rows in input order. LSD radix sort over 8-bit digits, skipping digits every key shares.
 pub fn sort_permutation(v: [i64], validity: Option<NullBitmap>) -> Vec<u64> {

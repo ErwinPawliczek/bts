@@ -18,7 +18,7 @@ pub struct BarsOptions {
     pub price: str
     /// Volume column (`Float64` or `Int64`); empty for none.
     pub volume: str = ""
-    /// Key column; empty for none.
+    /// Key column(s), comma-separated for a composite key (`"sym,venue"`); empty for none.
     pub by: str = ""
     /// Sort unsorted input (stably, by time) instead of failing.
     pub sort: bool = false
@@ -270,30 +270,10 @@ pub fn bars(move t: Table, opts: BarsOptions) -> Table fails { BtsError } {
     let ts_type: ColType = t.col(opts.ts)?.col_type()
     let _ = time_values(t.col(opts.ts)?)?
     let w: i64 = parse_every(opts.every, ts_type)?
-    let no_groups: Vec<u32> = []
-    let keyed: bool = !opts.by.is_empty()
+    let keys: Vec<str> = key_names(opts.by)?
     // Order check: global without a key, per key with one.
-    let grouping: Option<Grouping> = if keyed { .Some(KeyIndex.build(t.col(opts.by)?, true)?) } else { .None }
-    let bad: Option<u64> = {
-        let c = t.col(opts.ts)?
-        match grouping {
-            .Some(gr) => first_unsorted_in_groups(time_values(c)?.view_of(), c.validity, gr.gids, gr.index.len()),
-            .None => first_unsorted(time_values(c)?.view_of(), c.validity),
-        }
-    }
-    if bad is .Some(row) {
-        if !opts.sort {
-            let e: BtsError = match grouping {
-                .Some(gr) => unsorted_error("input", t.col(opts.ts)?, row, gr.gids, gr.index.describe(t.col(opts.by)?, gr.gids[row])),
-                .None => unsorted_error("input", t.col(opts.ts)?, row, no_groups, ""),
-            }
-            fail e
-        }
-        t = Table.sorted_by_time(move t, opts.ts)?
-        if keyed {
-            grouping = .Some(KeyIndex.build(t.col(opts.by)?, true)?)
-        }
-    }
+    let (sorted, grouping) = order_by_time(move t, opts.ts, keys, opts.sort)?
+    t = move sorted
     let px: Vec<f64> = numeric_as_f64(t.col(opts.price)?)?
     let kind: VolKind = .NoVolume
     let vf: Vec<f64> = []
@@ -315,6 +295,7 @@ pub fn bars(move t: Table, opts: BarsOptions) -> Table fails { BtsError } {
         }
     }
     let tc = t.col(opts.ts)?
+    let no_groups: Vec<u32> = []
     let st: BarState = match grouping {
         .Some(gr) => bar_pass(time_values(tc)?.view_of(), tc.validity, w, px, kind, vf, vi, vvalid, gr.gids, gr.index.len()),
         .None => bar_pass(time_values(tc)?.view_of(), tc.validity, w, px, kind, vf, vi, vvalid, no_groups, 1),
@@ -328,7 +309,9 @@ pub fn bars(move t: Table, opts: BarsOptions) -> Table fails { BtsError } {
     }
     let cols: Vec<Column> = [bucket_col]
     if grouping is .Some(gr) {
-        cols.push(gr.index.key_column(t.col(opts.by)?, st.o_gid, opts.by))
+        for kc in move gr.index.key_columns(t, st.o_gid)? {
+            cols.push(move kc)
+        }
     }
     let px_ok: Option<NullBitmap> = NullBitmap.from_flags(st.o_px_ok)
     cols.push(Column.from_f64("open", st.o_open.clone()).with_validity(px_ok.clone())?)
@@ -344,7 +327,7 @@ pub fn bars(move t: Table, opts: BarsOptions) -> Table fails { BtsError } {
     let out = Table.from_columns(move cols)?
     match grouping {
         .Some(gr) => {
-            let ranks: Vec<u32> = group_ranks(gr.index.sorted_groups(t.col(opts.by)?))
+            let ranks: Vec<u32> = group_ranks(gr.index.sorted_groups(t)?)
             let perm: Vec<u64> = [i for i in 0..st.o_bucket.len()]
             let bk = st.o_bucket
             let gd = st.o_gid
