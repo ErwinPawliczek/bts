@@ -137,9 +137,55 @@ test "asof join with empty and one row inputs" {
     assert out2.col("v")?.is_null(0)
 }
 
-test "asof join rejects mismatched time units" {
-    let left = Table.from_columns([Column.from_timestamps("ts", [1], .Ms)])?
-    let right = Table.from_columns([Column.from_timestamps("ts", [1], .Us)])?
-    let r = try asof_join(move left, move right, AsofOptions { on: "ts" })
-    assert r.is_err()
+test "asof join upcasts the coarser time unit to the finer one" {
+    // Left in seconds, right in milliseconds: compared (and output) in ms.
+    let left = Table.from_columns([
+        Column.from_timestamps("ts", [1, 2, 3, 5], .S).with_validity(NullBitmap.from_flags([true, true, false, true]))?,
+        Column.from_i64("id", [10, 20, 30, 50]),
+    ])?
+    let right = Table.from_columns([
+        Column.from_timestamps("ts", [999, 1000, 2001, 4999], .Ms),
+        Column.from_i64("v", [1, 2, 3, 4]),
+    ])?
+    let out = asof_join(move left, move right, AsofOptions { on: "ts" })?
+    assert out.col("ts")?.col_type() == .Timestamp { unit: .Ms }
+    assert out.col("ts")?.data == .Timestamp { v: [1000, 2000, 0, 5000], unit: .Ms }
+    assert out.col("ts")?.is_null(2)
+    assert out.col("ts_right")?.data == .Timestamp { v: [1000, 1000, 0, 4999], unit: .Ms }
+    assert csv_text(out) == "ts,id,ts_right,v\n1970-01-01T00:00:01.000,10,1970-01-01T00:00:01.000,2\n1970-01-01T00:00:02.000,20,1970-01-01T00:00:01.000,2\n,30,,\n1970-01-01T00:00:05.000,50,1970-01-01T00:00:04.999,4\n"
+    // The right side can be the coarser one too, and timestamp keys are unified as well.
+    let l2 = Table.from_columns([Column.from_timestamps("t", [1_500_000_000], .Ns), Column.from_timestamps("k", [7_000_000], .Us)])?
+    let r2 = Table.from_columns([Column.from_timestamps("t", [1, 2], .S), Column.from_timestamps("k", [7, 7], .S), Column.from_i64("x", [1, 2])])?
+    let o2 = asof_join(move l2, move r2, AsofOptions { on: "t", by: "k" })?
+    assert o2.col("x")?.data == .Int64 { v: [1] }
+    assert !o2.col("x")?.is_null(0)
+}
+
+test "asof join unit upcast overflow is an error" {
+    let left = Table.from_columns([Column.from_timestamps("ts", [1, 9_300_000_000], .S)])?
+    let right = Table.from_columns([Column.from_timestamps("ts", [1], .Ns)])?
+    let msg = try { let _ = asof_join(move left, move right, AsofOptions { on: "ts" })?; "" } catch {
+        e => e.message(),
+    }
+    assert msg.contains("left")
+    assert msg.contains("overflows i64")
+    assert msg.contains("row 1")
+    // i64 and timestamp time columns still do not mix.
+    let l3 = Table.from_columns([Column.from_i64("ts", [1])])?
+    let r3 = Table.from_columns([Column.from_timestamps("ts", [1], .Us)])?
+    assert (try asof_join(move l3, move r3, AsofOptions { on: "ts" })).is_err()
+}
+
+test "time unit conversion helpers" {
+    assert finer_unit(.S, .Ms) == .Ms
+    assert finer_unit(.Ns, .Us) == .Ns
+    let c = Column.from_timestamps("t", [-2, 3], .Ms)
+    assert c.to_time_unit(.Us)?.data == .Timestamp { v: [-2000, 3000], unit: .Us }
+    assert c.to_time_unit(.Ms)? == c
+    assert (try c.to_time_unit(.S)).is_err()
+    assert (try Column.from_i64("i", [1]).to_time_unit(.Ns)).is_err()
+    let kb = Column.from_timestamps("k", [1], .S)
+    let kp = Column.from_timestamps("k", [1000], .Ms)
+    let gr = KeyIndex.build(kb, false)?
+    assert (try gr.index.probe(kb, kp)).is_err()
 }

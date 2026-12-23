@@ -240,6 +240,9 @@ pub fn KeyIndex.probe(ix: KeyIndex, build: Column, probe: Column) -> Vec<u32> fa
         }
         fail BtsError.Invalid { msg: "key columns differ in type: '${build.name}' is ${build.col_type().label()}, '${probe.name}' is ${probe.col_type().label()}" }
     }
+    if build.col_type() is .Timestamp { unit: bu } && probe.col_type() is .Timestamp { unit: pu } && bu != pu {
+        fail BtsError.Invalid { msg: "key columns differ in timestamp unit: '${build.name}' is ${bu.label()}, '${probe.name}' is ${pu.label()} (convert one with Column.to_time_unit)" }
+    }
     let n: u64 = probe.len()
     let out: Vec<u32> = Vec.with_capacity(n)
     match probe.data {

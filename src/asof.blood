@@ -206,7 +206,8 @@ pub fn asof_indices_grouped(lts: [i64], lvalid: Option<NullBitmap>, lg: [u32], r
     out
 }
 
-/// Fail unless both time columns are timestamps of the same unit, or both `Int64`.
+/// Fail unless both time columns are timestamps (of the same unit, after
+/// [[unify_time_units]]) or both `Int64`.
 priv fn check_time_types(l: Column, r: Column) fails { BtsError } {
     let _ = time_values(l)?
     let _ = time_values(r)?
@@ -230,8 +231,17 @@ priv fn unsorted_row_in_groups(t: Table, ts: str, gids: [u32], groups: u64) -> O
 /// Backward as-of join of `left` and `right` (see [[AsofOptions]]). Output: the selected left
 /// columns (one row per left row, in left order — sorted order when `sort` reordered it), then
 /// the selected right columns of each row's match (null when there is none).
+///
+/// Time (and timestamp `by` key) columns of different units are first converted to the finer
+/// unit with checked multiplication; the output carries the finer unit, and a value that does
+/// not fit in `i64` after scaling is an error.
 pub fn asof_join(move left: Table, move right: Table, opts: AsofOptions) -> Table fails { BtsError } {
     let right_on: str = if opts.right_on.is_empty() { opts.on.clone() } else { opts.right_on.clone() }
+    // Timestamps of different units are compared in the finer unit (checked scaling).
+    unify_time_units(mut left, opts.on, "left", mut right, right_on, "right")?
+    if !opts.by.is_empty() {
+        unify_time_units(mut left, opts.by, "left", mut right, opts.by, "right")?
+    }
     check_time_types(left.col(opts.on)?, right.col(right_on)?)?
     let no_groups: Vec<u32> = []
     let idx: Vec<i64> = if opts.by.is_empty() {

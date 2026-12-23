@@ -12,6 +12,68 @@ pub fn time_values(c: Column) -> view Vec<i64> from { c } fails { BtsError } {
     }
 }
 
+/// The finer of two timestamp units (more ticks per second).
+pub fn finer_unit(a: TimeUnit, b: TimeUnit) -> TimeUnit {
+    if a.per_second() >= b.per_second() { a } else { b }
+}
+
+/// A copy of the `Timestamp` column `c` in unit `to`, which must be at least as fine as the
+/// column's unit. Values are scaled with checked multiplication (an overflow fails, naming the
+/// row and value); nulls stay null.
+pub fn Column.to_time_unit(c: Column, to: TimeUnit) -> Column fails { BtsError } {
+    match c.data {
+        .Timestamp { v, unit } => {
+            if unit == to {
+                return c.clone()
+            }
+            if unit.per_second() > to.per_second() {
+                fail BtsError.Invalid { msg: "cannot convert timestamp column '${c.name}' from ${unit.label()} to the coarser unit ${to.label()} without losing precision" }
+            }
+            let f: i64 = to.per_second() / unit.per_second()
+            let n: u64 = v.len()
+            let out: Vec<i64> = Vec.with_capacity(n)
+            let has_nulls: bool = c.validity.is_some()
+            for i in 0..n {
+                if has_nulls && c.is_null(i) {
+                    out.push(0)
+                    continue
+                }
+                let x: i64 = std.i64.checked_mul(v[i], f) catch {
+                    _ => fail BtsError.Invalid {
+                        msg: "timestamp column '${c.name}' cannot be converted from ${unit.label()} to ${to.label()}: value ${v[i]} at row $i overflows i64",
+                    },
+                }
+                out.push(x)
+            }
+            Column { name: c.name.clone(), data: .Timestamp { v: move out, unit: to }, validity: c.validity.clone() }
+        },
+        .Int64 { .. } | .Float64 { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Invalid { msg: "column '${c.name}' is ${c.col_type().label()}, not a timestamp" },
+    }
+}
+
+/// When `a[a_col]` and `b[b_col]` are both timestamps of different units, convert the coarser
+/// one in place to the finer unit (see [[Column.to_time_unit]]) so their values compare
+/// directly. Anything else (same unit, non-timestamp columns) is left unchanged.
+pub fn unify_time_units(mut a: Table, a_col: str, a_side: str, mut b: Table, b_col: str, b_side: str) fails { BtsError } {
+    let ta: ColType = a.col(a_col)?.col_type()
+    let tb: ColType = b.col(b_col)?.col_type()
+    if ta is .Timestamp { unit: ua } && tb is .Timestamp { unit: ub } && ua != ub {
+        let to: TimeUnit = finer_unit(ua, ub)
+        if ua != to {
+            let i: u64 = a.col_index(a_col) ?? 0
+            a.columns[i] = a.columns[i].to_time_unit(to) catch {
+                e => fail BtsError.Invalid { msg: "$a_side ${e.message()}" },
+            }
+        }
+        if ub != to {
+            let j: u64 = b.col_index(b_col) ?? 0
+            b.columns[j] = b.columns[j].to_time_unit(to) catch {
+                e => fail BtsError.Invalid { msg: "$b_side ${e.message()}" },
+            }
+        }
+    }
+}
+
 /// First row whose non-null value is smaller than the previous non-null value, or `.None`
 /// when the non-null values never decrease.
 pub fn first_unsorted(v: [i64], validity: Option<NullBitmap>) -> Option<u64> {

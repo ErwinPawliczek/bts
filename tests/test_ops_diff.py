@@ -419,6 +419,110 @@ def test_asof_options_and_unsorted(files, seeds):
         check_table(header, body, exp, f"asof --by --sort seed={seed}")
 
 
+UNIT_PER_SEC = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
+
+
+def unit_series(rnd, n, unit, by, p_dup):
+    """Sorted times (ints in `unit`, ~1000 s span; nulls, duplicates), keys, and ids."""
+    base_ns = 1_704_067_200 * 10**9
+    t_ns = sorted(base_ns + rnd.randint(0, 1000 * 10**9) for _ in range(n))
+    div = 10**9 // UNIT_PER_SEC[unit]
+    ts = []
+    for i, v in enumerate(t_ns):
+        if i > 0 and rnd.random() < p_dup and ts[-1] is not None:
+            ts.append(ts[-1])
+        else:
+            ts.append(None if rnd.random() < 0.05 else v // div)
+    # Nulls between values keep the non-null values sorted.
+    cols = {"ts": ("ts", ts)}
+    if by:
+        cols["k"] = ("str", [None if rnd.random() < 0.03 else rnd.choice(["a", "b", "c"]) for _ in range(n)])
+    return Data(cols)
+
+
+def test_asof_mixed_units(files, seeds):
+    """asof between timestamp columns of different units compares (and outputs) the finer unit."""
+    units = list(UNIT_PER_SEC)
+    for seed in range(seeds):
+        for lu in units:
+            for ru in units:
+                if lu == ru:
+                    continue
+                rnd = random.Random(f"asof-units-{seed}-{lu}-{ru}")
+                by = rnd.random() < 0.5
+                fine = lu if UNIT_PER_SEC[lu] >= UNIT_PER_SEC[ru] else ru
+                left = unit_series(rnd, rnd.choice(SIZES[1:]), lu, by, 0.1)
+                right = unit_series(rnd, rnd.choice(SIZES[1:]), ru, by, 0.3)
+                left.cols["id"] = ("i64", list(range(len(left))))
+                right.cols["v"] = ("i64", [rnd.randint(-999, 999) for _ in range(len(right))])
+                # The reference works on both sides rescaled to the finer unit.
+                def scaled(d, unit):
+                    f = UNIT_PER_SEC[fine] // UNIT_PER_SEC[unit]
+                    cols = dict(d.cols)
+                    cols["ts"] = ("ts", [None if t is None else t * f for t in d.v("ts")])
+                    return Data(cols)
+                ls, rs = scaled(left, lu), scaled(right, ru)
+                ref = asof_ref(ls, rs, by)
+                asof_crosscheck(ls, rs, by, ref)
+                paths = []
+                for d, unit in ((left, lu), (right, ru)):
+                    files.n += 1
+                    path = files.tmp / f"u{files.n}.parquet"
+                    arrays = {"ts": pa.array(d.v("ts"), pa.timestamp(unit))}
+                    if by:
+                        arrays["k"] = pa.array(d.v("k"), pa.string())
+                    extra = "id" if "id" in d.cols else "v"
+                    arrays[extra] = pa.array(d.v(extra), pa.int64())
+                    pq.write_table(pa.table(arrays), path)
+                    paths.append(path)
+                header, body = bts_rows("asof", *paths, "--on", "ts", *(["--by", "k"] if by else []))
+                exp = [("ts", "ts", ls.v("ts"))] + ([("k", "str", ls.v("k"))] if by else []) + [("id", "i64", ls.v("id"))]
+                exp += [("ts_right", "ts", [None if j < 0 else rs.v("ts")[j] for j in ref]),
+                        ("v", "i64", [None if j < 0 else rs.v("v")[j] for j in ref])]
+                ctx = f"asof units seed={seed} {lu}->{ru} by={by}"
+                STATS["cases"] += 1
+                assert header == [e[0] for e in exp], f"{ctx}: header {header}"
+                assert len(body) == len(left), ctx
+                for j, (name, kind, vals) in enumerate(exp):
+                    for i, want in enumerate(vals):
+                        STATS["cells"] += 1
+                        got = body[i][j]
+                        if want is None:
+                            assert got is None, f"{ctx} {name} row {i}: {got!r}"
+                        elif kind == "ts":
+                            assert got == iso(want, fine), f"{ctx} {name} row {i}: {got!r} != {iso(want, fine)!r}"
+                        else:
+                            assert got == str(want), f"{ctx} {name} row {i}: {got!r} != {want!r}"
+        # Parquet left (ns) against CSV right (ISO text read as the default us).
+        rnd = random.Random(f"asof-units-csv-{seed}")
+        left = unit_series(rnd, 300, "ns", False, 0.1)
+        right = unit_series(rnd, 200, "us", False, 0.3)
+        right.cols["v"] = ("i64", [rnd.randint(-999, 999) for _ in range(len(right))])
+        files.n += 1
+        lp = files.tmp / f"u{files.n}.parquet"
+        pq.write_table(pa.table({"ts": pa.array(left.v("ts"), pa.timestamp("ns"))}), lp)
+        rp = files.tmp / f"u{files.n}.csv"
+        csv_safe(right)
+        write_csv(right, rp, "iso")
+        rs = Data({"ts": ("ts", [None if t is None else t * 1000 for t in right.v("ts")]), "v": right.cols["v"]})
+        ref = asof_ref(left, rs, False)
+        header, body = bts_rows("asof", lp, rp, "--on", "ts")
+        assert header == ["ts", "ts_right", "v"], header
+        for i, j in enumerate(ref):
+            t = left.v("ts")[i]
+            assert body[i][0] == (None if t is None else iso(t, "ns")), (i, body[i])
+            assert body[i][1] == (None if j < 0 else iso(rs.v("ts")[j], "ns")), (i, body[i], j)
+            assert body[i][2] == (None if j < 0 else str(rs.v("v")[j])), (i, body[i], j)
+    # Scaling that overflows i64 is an error, not a wrapped value.
+    d = files.tmp / "overflow"
+    d.mkdir(exist_ok=True)
+    pq.write_table(pa.table({"ts": pa.array([1, 9_300_000_000], pa.timestamp("s"))}), d / "l.parquet")
+    pq.write_table(pa.table({"ts": pa.array([5], pa.timestamp("ns"))}), d / "r.parquet")
+    p = bts("asof", d / "l.parquet", d / "r.parquet", "--on", "ts", ok=False)
+    err = p.stderr.decode()
+    assert p.returncode == 1 and "overflows i64" in err and "left" in err and "9300000000" in err, err
+
+
 # ------------------------------------------------------------------------------------------------
 # bars
 # ------------------------------------------------------------------------------------------------
@@ -702,7 +806,7 @@ def test_cli_help_usage_and_output(files, seeds):
     assert "x_sum" in table and "rows x 3 columns]" in table, table
 
 
-TESTS = [test_asof, test_asof_options_and_unsorted, test_bars, test_bars_unsorted, test_rolling,
+TESTS = [test_asof, test_asof_options_and_unsorted, test_asof_mixed_units, test_bars, test_bars_unsorted, test_rolling,
          test_rolling_unsorted_and_errors, test_groupby, test_cli_help_usage_and_output]
 
 
