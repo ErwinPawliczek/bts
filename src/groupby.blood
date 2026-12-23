@@ -168,10 +168,13 @@ priv fn new_accum(groups: u64) -> Accum {
     }
 }
 
+@overflow(wrap)
 priv fn accumulate_f64(mut acc: Accum, gids: [u32], v: [f64], validity: Option<NullBitmap>) {
+    let n: u64 = v.len()
+    let gs: [u32] = gids[..n]
     let has_nulls: bool = validity.is_some()
-    for i in 0..v.len() {
-        let gid: u32 = gids[i]
+    for i in 0..n {
+        let gid: u32 = gs[i]
         if gid == NO_GROUP {
             continue
         }
@@ -194,10 +197,13 @@ priv fn accumulate_f64(mut acc: Accum, gids: [u32], v: [f64], validity: Option<N
     }
 }
 
+@overflow(wrap)
 priv fn accumulate_i64(mut acc: Accum, gids: [u32], v: [i64], validity: Option<NullBitmap>) {
+    let n: u64 = v.len()
+    let gs: [u32] = gids[..n]
     let has_nulls: bool = validity.is_some()
-    for i in 0..v.len() {
-        let gid: u32 = gids[i]
+    for i in 0..n {
+        let gid: u32 = gs[i]
         if gid == NO_GROUP {
             continue
         }

@@ -1,0 +1,5 @@
+Package {
+    name: "repro2"
+    src: "src"
+    entry: "repro2.main"
+}

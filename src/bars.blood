@@ -90,6 +90,7 @@ pub fn parse_duration(s: str, t: ColType, opt: str, allow_zero: bool) -> i64 fai
 }
 
 /// Start of the bucket of width `w > 0` holding `t` (floor division).
+@overflow(wrap)
 @inline
 pub fn bucket_start(t: i64, w: i64) -> i64 {
     let r: i64 = t % w
@@ -121,20 +122,57 @@ enum VolKind {
     Int,
 }
 
-/// Per-group running bar plus the finished bars, as parallel vectors.
+/// Borrow an `f64` column's values without cloning.
+fn f64_values(c: Column) -> view Vec<f64> from { c } fails { BtsError } {
+    match c.data {
+        .Float64 { v } => v,
+        .Int64 { .. } | .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "column '${c.name}' is ${c.col_type().label()}; it must be numeric (f64 or i64)" },
+    }
+}
+
+/// Borrow an `i64` column's values without cloning.
+fn i64_values(c: Column) -> view Vec<i64> from { c } fails { BtsError } {
+    match c.data {
+        .Int64 { v } => v,
+        .Float64 { .. } | .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "column '${c.name}' is ${c.col_type().label()}; it must be numeric (f64 or i64)" },
+    }
+}
+
+/// Per-group running bar state packed in one struct for L1 cache locality and single bounds check.
+struct RunningBar {
+    cur: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    vf: f64,
+    vi: i64,
+    cnt: i64,
+    active: bool,
+    has_px: bool,
+    has_v: bool,
+}
+
+fn empty_running() -> RunningBar {
+    RunningBar {
+        cur: 0i64,
+        open: 0.0,
+        high: 0.0,
+        low: 0.0,
+        close: 0.0,
+        vf: 0.0,
+        vi: 0i64,
+        cnt: 0i64,
+        active: false,
+        has_px: false,
+        has_v: false,
+    }
+}
+
+/// Per-group running bar plus the finished bars.
 struct BarState {
-    // Running bar per group.
-    active: Vec<bool>,
-    cur: Vec<i64>,
-    open: Vec<f64>,
-    high: Vec<f64>,
-    low: Vec<f64>,
-    close: Vec<f64>,
-    has_px: Vec<bool>,
-    vf: Vec<f64>,
-    vi: Vec<i64>,
-    has_v: Vec<bool>,
-    cnt: Vec<i64>,
+    // Running bar per group (AoS: 1 cache line per group, 1 bounds check).
+    run: Vec<RunningBar>,
     // Finished bars.
     o_bucket: Vec<i64>,
     o_gid: Vec<u32>,
@@ -152,17 +190,7 @@ struct BarState {
 
 fn new_state(groups: u64) -> BarState {
     BarState {
-        active: Vec.filled(groups, false),
-        cur: Vec.filled(groups, 0i64),
-        open: Vec.filled(groups, 0.0),
-        high: Vec.filled(groups, 0.0),
-        low: Vec.filled(groups, 0.0),
-        close: Vec.filled(groups, 0.0),
-        has_px: Vec.filled(groups, false),
-        vf: Vec.filled(groups, 0.0),
-        vi: Vec.filled(groups, 0i64),
-        has_v: Vec.filled(groups, false),
-        cnt: Vec.filled(groups, 0i64),
+        run: Vec.filled(groups, empty_running()),
         o_bucket: Vec.new(),
         o_gid: Vec.new(),
         o_open: Vec.new(),
@@ -178,106 +206,43 @@ fn new_state(groups: u64) -> BarState {
     }
 }
 
+@cold
 fn flush_bar(mut st: BarState, g: u64) {
-    st.o_bucket.push(st.cur[g])
+    st.o_bucket.push(st.run[g].cur)
     st.o_gid.push(g.to_u32())
-    st.o_open.push(st.open[g])
-    st.o_high.push(st.high[g])
-    st.o_low.push(st.low[g])
-    st.o_close.push(st.close[g])
-    st.o_px_ok.push(st.has_px[g])
-    st.o_vf.push(st.vf[g])
-    st.o_vi.push(st.vi[g])
-    st.o_v_ok.push(st.has_v[g])
-    st.o_cnt.push(st.cnt[g])
+    st.o_open.push(st.run[g].open)
+    st.o_high.push(st.run[g].high)
+    st.o_low.push(st.run[g].low)
+    st.o_close.push(st.run[g].close)
+    st.o_px_ok.push(st.run[g].has_px)
+    st.o_vf.push(st.run[g].vf)
+    st.o_vi.push(st.run[g].vi)
+    st.o_v_ok.push(st.run[g].has_v)
+    st.o_cnt.push(st.run[g].cnt)
 }
 
+@inline
 fn start_bar(mut st: BarState, g: u64, b: i64) {
-    st.active[g] = true
-    st.cur[g] = b
-    st.has_px[g] = false
-    st.has_v[g] = false
-    st.vf[g] = 0.0
-    st.vi[g] = 0
-    st.cnt[g] = 0
-    st.open[g] = 0.0
-    st.high[g] = 0.0
-    st.low[g] = 0.0
-    st.close[g] = 0.0
+    st.run[g].active = true
+    st.run[g].cur = b
+    st.run[g].has_px = false
+    st.run[g].has_v = false
+    st.run[g].vf = 0.0
+    st.run[g].vi = 0
+    st.run[g].cnt = 0
+    st.run[g].open = 0.0
+    st.run[g].high = 0.0
+    st.run[g].low = 0.0
+    st.run[g].close = 0.0
 }
 
 /// One pass over rows in time order (within each group). `gids` empty means a single group.
 fn bar_pass(ts: [i64], tvalid: Option<NullBitmap>, w: i64, px: [f64], kind: VolKind, vf: [f64], vi: [i64], vvalid: Option<NullBitmap>, gids: [u32], groups: u64) -> BarState {
-    let st = new_state(groups)
-    let n: u64 = ts.len()
-    let keyed: bool = gids.len() > 0
-    let has_tnull: bool = tvalid.is_some()
-    for i in 0..n {
-        if has_tnull && tvalid is .Some(tb) && tb.is_null(i) {
-            continue
-        }
-        let b: i64 = bucket_start(ts[i], w)
-        let g: u64 = if keyed { gids[i].to_u64() } else { 0 }
-        if !st.active[g] || st.cur[g] != b {
-            if st.active[g] {
-                flush_bar(mut st, g)
-            }
-            start_bar(mut st, g, b)
-        }
-        st.cnt[g] += 1
-        let p: f64 = px[i]
-        if !p.is_nan() {
-            if st.has_px[g] {
-                if p > st.high[g] {
-                    st.high[g] = p
-                }
-                if p < st.low[g] {
-                    st.low[g] = p
-                }
-            } else {
-                st.open[g] = p
-                st.high[g] = p
-                st.low[g] = p
-                st.has_px[g] = true
-            }
-            st.close[g] = p
-        }
-        match kind {
-            .NoVolume => {},
-            .Float => {
-                let v: f64 = vf[i]
-                if !v.is_nan() {
-                    st.vf[g] += v
-                    st.has_v[g] = true
-                }
-            },
-            .Int => {
-                let ok: bool = match vvalid {
-                    .Some(vb) => vb.is_valid(i),
-                    .None => true,
-                }
-                if ok {
-                    let a: i64 = st.vi[g]
-                    let x: i64 = vi[i]
-                    let s: i64 = a.wrapping_add(x)
-                    if ((a ^ s) & (x ^ s)) < 0 {
-                        st.overflow = true
-                    }
-                    st.vi[g] = s
-                    st.has_v[g] = true
-                }
-            },
-        }
-    }
-    for g in 0..groups {
-        if st.active[g] {
-            flush_bar(mut st, g)
-        }
-    }
-    st
+    bar_pass_range(ts, tvalid, w, px, kind, vf, vi, vvalid, gids, groups, 0, ts.len())
 }
 
 /// Process rows `[row_a, row_b)` for groups in `[g_lo, g_hi)` (when keyed) or group 0 (when unkeyed).
+@overflow(wrap)
 priv fn bar_pass_slice(
     ts: [i64], tvalid: Option<NullBitmap>, w: i64,
     px: [f64], kind: VolKind, vf: [f64], vi: [i64], vvalid: Option<NullBitmap>,
@@ -289,7 +254,11 @@ priv fn bar_pass_slice(
     let has_tnull: bool = tvalid.is_some()
     let lo32: u32 = g_lo.to_u32()
     let hi32: u32 = g_hi.to_u32()
-    for i in row_a..row_b {
+    let ts_s: [i64] = ts[row_a..row_b]
+    let px_s: [f64] = px[row_a..row_b]
+    let len: u64 = ts_s.len()
+    for k in 0..len {
+        let i: u64 = row_a + k
         let g: u64 = if keyed {
             let gid: u32 = gids[i]
             if gid < lo32 || gid >= hi32 {
@@ -302,34 +271,37 @@ priv fn bar_pass_slice(
         if has_tnull && tvalid is .Some(tb) && tb.is_null(i) {
             continue
         }
-        let b: i64 = bucket_start(ts[i], w)
-        if !st.active[g] || st.cur[g] != b {
-            if st.active[g] {
-                flush_bar(mut st, g)
+        let t: i64 = ts_s[k]
+        if !st.run[g].active || t.to_u64().wrapping_sub(st.run[g].cur.to_u64()) >= w.to_u64() {
+            let b: i64 = bucket_start(t, w)
+            if !st.run[g].active || st.run[g].cur != b {
+                if st.run[g].active {
+                    flush_bar(mut st, g)
+                }
+                start_bar(mut st, g, b)
             }
-            start_bar(mut st, g, b)
         }
-        st.cnt[g] += 1
-        let p: f64 = px[i]
+        st.run[g].cnt += 1
+        let p: f64 = px_s[k]
         if !p.is_nan() {
-            if st.has_px[g] {
-                if p > st.high[g] { st.high[g] = p }
-                if p < st.low[g] { st.low[g] = p }
+            if st.run[g].has_px {
+                if p > st.run[g].high { st.run[g].high = p }
+                if p < st.run[g].low { st.run[g].low = p }
             } else {
-                st.open[g] = p
-                st.high[g] = p
-                st.low[g] = p
-                st.has_px[g] = true
+                st.run[g].open = p
+                st.run[g].high = p
+                st.run[g].low = p
+                st.run[g].has_px = true
             }
-            st.close[g] = p
+            st.run[g].close = p
         }
         match kind {
             .NoVolume => {},
             .Float => {
                 let v: f64 = vf[i]
                 if !v.is_nan() {
-                    st.vf[g] += v
-                    st.has_v[g] = true
+                    st.run[g].vf += v
+                    st.run[g].has_v = true
                 }
             },
             .Int => {
@@ -338,20 +310,20 @@ priv fn bar_pass_slice(
                     .None => true,
                 }
                 if ok {
-                    let a: i64 = st.vi[g]
+                    let a: i64 = st.run[g].vi
                     let x: i64 = vi[i]
                     let s: i64 = a.wrapping_add(x)
                     if ((a ^ s) & (x ^ s)) < 0 {
                         st.overflow = true
                     }
-                    st.vi[g] = s
-                    st.has_v[g] = true
+                    st.run[g].vi = s
+                    st.run[g].has_v = true
                 }
             },
         }
     }
     for g in 0..local_groups {
-        if st.active[g] {
+        if st.run[g].active {
             flush_bar(mut st, g)
         }
     }
@@ -364,8 +336,8 @@ priv fn bar_pass_slice(
     st
 }
 
-
 /// Process rows `[row_a, row_b)` across all `groups` in time order (within each group).
+@overflow(wrap)
 fn bar_pass_range(
     ts: [i64], tvalid: Option<NullBitmap>, w: i64,
     px: [f64], kind: VolKind, vf: [f64], vi: [i64], vvalid: Option<NullBitmap>,
@@ -374,39 +346,95 @@ fn bar_pass_range(
     let st = new_state(groups)
     let keyed: bool = gids.len() > 0
     let has_tnull: bool = tvalid.is_some()
-    for i in row_a..row_b {
+    let ts_s: [i64] = ts[row_a..row_b]
+    let px_s: [f64] = px[row_a..row_b]
+    let len: u64 = ts_s.len()
+    // Fast path: no null timestamps, keyed, Int volume without nulls (common OHLCV case).
+    if !has_tnull && keyed && kind == .Int && vvalid.is_none() {
+        let gids_s: [u32] = gids[row_a..row_b]
+        let vi_s: [i64] = vi[row_a..row_b]
+        let wu: u64 = w.to_u64()
+        let ov: bool = false
+        for k in 0..len {
+            let t: i64 = ts_s[k]
+            let g: u64 = gids_s[k].to_u64()
+            if !st.run[g].active || t.to_u64().wrapping_sub(st.run[g].cur.to_u64()) >= wu {
+                let b: i64 = bucket_start(t, w)
+                if !st.run[g].active || st.run[g].cur != b {
+                    if st.run[g].active {
+                        flush_bar(mut st, g)
+                    }
+                    start_bar(mut st, g, b)
+                }
+            }
+            st.run[g].cnt += 1
+            let p: f64 = px_s[k]
+            if !p.is_nan() {
+                if st.run[g].has_px {
+                    if p > st.run[g].high { st.run[g].high = p }
+                    if p < st.run[g].low { st.run[g].low = p }
+                } else {
+                    st.run[g].open = p
+                    st.run[g].high = p
+                    st.run[g].low = p
+                    st.run[g].has_px = true
+                }
+                st.run[g].close = p
+            }
+            let a: i64 = st.run[g].vi
+            let x: i64 = vi_s[k]
+            let s: i64 = a.wrapping_add(x)
+            if ((a ^ s) & (x ^ s)) < 0 {
+                ov = true
+            }
+            st.run[g].vi = s
+            st.run[g].has_v = true
+        }
+        st.overflow = ov
+        for g in 0..groups {
+            if st.run[g].active {
+                flush_bar(mut st, g)
+            }
+        }
+        return st
+    }
+    for k in 0..len {
+        let i: u64 = row_a + k
         if has_tnull && tvalid is .Some(tb) && tb.is_null(i) {
             continue
         }
-        let b: i64 = bucket_start(ts[i], w)
+        let t: i64 = ts_s[k]
         let g: u64 = if keyed { gids[i].to_u64() } else { 0 }
-        if !st.active[g] || st.cur[g] != b {
-            if st.active[g] {
-                flush_bar(mut st, g)
+        if !st.run[g].active || t.to_u64().wrapping_sub(st.run[g].cur.to_u64()) >= w.to_u64() {
+            let b: i64 = bucket_start(t, w)
+            if !st.run[g].active || st.run[g].cur != b {
+                if st.run[g].active {
+                    flush_bar(mut st, g)
+                }
+                start_bar(mut st, g, b)
             }
-            start_bar(mut st, g, b)
         }
-        st.cnt[g] += 1
-        let p: f64 = px[i]
+        st.run[g].cnt += 1
+        let p: f64 = px_s[k]
         if !p.is_nan() {
-            if st.has_px[g] {
-                if p > st.high[g] { st.high[g] = p }
-                if p < st.low[g] { st.low[g] = p }
+            if st.run[g].has_px {
+                if p > st.run[g].high { st.run[g].high = p }
+                if p < st.run[g].low { st.run[g].low = p }
             } else {
-                st.open[g] = p
-                st.high[g] = p
-                st.low[g] = p
-                st.has_px[g] = true
+                st.run[g].open = p
+                st.run[g].high = p
+                st.run[g].low = p
+                st.run[g].has_px = true
             }
-            st.close[g] = p
+            st.run[g].close = p
         }
         match kind {
             .NoVolume => {},
             .Float => {
                 let v: f64 = vf[i]
                 if !v.is_nan() {
-                    st.vf[g] += v
-                    st.has_v[g] = true
+                    st.run[g].vf += v
+                    st.run[g].has_v = true
                 }
             },
             .Int => {
@@ -415,20 +443,20 @@ fn bar_pass_range(
                     .None => true,
                 }
                 if ok {
-                    let a: i64 = st.vi[g]
+                    let a: i64 = st.run[g].vi
                     let x: i64 = vi[i]
                     let s: i64 = a.wrapping_add(x)
                     if ((a ^ s) & (x ^ s)) < 0 {
                         st.overflow = true
                     }
-                    st.vi[g] = s
-                    st.has_v[g] = true
+                    st.run[g].vi = s
+                    st.run[g].has_v = true
                 }
             },
         }
     }
     for g in 0..groups {
-        if st.active[g] {
+        if st.run[g].active {
             flush_bar(mut st, g)
         }
     }
@@ -547,25 +575,39 @@ pub fn bars_par(move t: Table, opts: BarsOptions) -> Table needs { std.tasks.Tas
     let keys: Vec<str> = key_names(opts.by)?
     let (sorted, grouping) = order_by_time_par(move t, opts.ts, keys, opts.sort, opts.threads)?
     t = move sorted
-    let px: Vec<f64> = numeric_as_f64(t.col(opts.price)?)?
+    let pxc = t.col(opts.price)?
+    let px_direct: bool = pxc.validity.is_none() && (match pxc.data { .Float64 { .. } => true, _ => false })
+    let px_owned: Vec<f64> = if px_direct { [] } else { numeric_as_f64(pxc)? }
+    let px: [f64] = if px_direct { f64_values(pxc)?.view_of() } else { px_owned.view_of() }
     let kind: VolKind = .NoVolume
-    let vf: Vec<f64> = []
-    let vi: Vec<i64> = []
+    let vf_owned: Vec<f64> = []
+    let vi_empty: Vec<i64> = []
+    let vf_empty: Vec<f64> = []
+    let vf_direct: bool = false
     let vvalid: Option<NullBitmap> = .None
     if !opts.volume.is_empty() {
         let vc = t.col(opts.volume)?
         match vc.data {
-            .Int64 { v } => {
+            .Int64 { .. } => {
                 kind = .Int
-                vi = v.clone()
                 vvalid = vc.validity.clone()
             },
             .Float64 { .. } => {
                 kind = .Float
-                vf = numeric_as_f64(vc)?
+                if vc.validity.is_none() {
+                    vf_direct = true
+                } else {
+                    vf_owned = numeric_as_f64(vc)?
+                }
             },
             .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "volume column '${vc.name}' is ${vc.col_type().label()}; it must be numeric (f64 or i64)" },
         }
+    }
+    let vi: [i64] = if kind == .Int { i64_values(t.col(opts.volume)?)?.view_of() } else { vi_empty.view_of() }
+    let vf: [f64] = if kind == .Float {
+        if vf_direct { f64_values(t.col(opts.volume)?)?.view_of() } else { vf_owned.view_of() }
+    } else {
+        vf_empty.view_of()
     }
     let tc = t.col(opts.ts)?
     let tv: [i64] = time_values(tc)?.view_of()
@@ -690,25 +732,39 @@ pub fn bars(move t: Table, opts: BarsOptions) -> Table fails { BtsError } {
     // Order check: global without a key, per key with one.
     let (sorted, grouping) = order_by_time(move t, opts.ts, keys, opts.sort)?
     t = move sorted
-    let px: Vec<f64> = numeric_as_f64(t.col(opts.price)?)?
+    let pxc = t.col(opts.price)?
+    let px_direct: bool = pxc.validity.is_none() && (match pxc.data { .Float64 { .. } => true, _ => false })
+    let px_owned: Vec<f64> = if px_direct { [] } else { numeric_as_f64(pxc)? }
+    let px: [f64] = if px_direct { f64_values(pxc)?.view_of() } else { px_owned.view_of() }
     let kind: VolKind = .NoVolume
-    let vf: Vec<f64> = []
-    let vi: Vec<i64> = []
+    let vf_owned: Vec<f64> = []
+    let vi_empty: Vec<i64> = []
+    let vf_empty: Vec<f64> = []
+    let vf_direct: bool = false
     let vvalid: Option<NullBitmap> = .None
     if !opts.volume.is_empty() {
         let vc = t.col(opts.volume)?
         match vc.data {
-            .Int64 { v } => {
+            .Int64 { .. } => {
                 kind = .Int
-                vi = v.clone()
                 vvalid = vc.validity.clone()
             },
             .Float64 { .. } => {
                 kind = .Float
-                vf = numeric_as_f64(vc)?
+                if vc.validity.is_none() {
+                    vf_direct = true
+                } else {
+                    vf_owned = numeric_as_f64(vc)?
+                }
             },
             .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "volume column '${vc.name}' is ${vc.col_type().label()}; it must be numeric (f64 or i64)" },
         }
+    }
+    let vi: [i64] = if kind == .Int { i64_values(t.col(opts.volume)?)?.view_of() } else { vi_empty.view_of() }
+    let vf: [f64] = if kind == .Float {
+        if vf_direct { f64_values(t.col(opts.volume)?)?.view_of() } else { vf_owned.view_of() }
+    } else {
+        vf_empty.view_of()
     }
     let tc = t.col(opts.ts)?
     let no_groups: Vec<u32> = []

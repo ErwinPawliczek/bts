@@ -1,0 +1,51 @@
+namespace repro1
+
+@overflow(wrap)
+fn run_push(x: [f64]) -> Vec<f64> {
+    let n: u64 = x.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let acc: f64 = 0.0
+    for i in 0..n {
+        acc += x[i]
+        out.push(acc)
+    }
+    out
+}
+
+@overflow(wrap)
+fn run_filled(x: [f64]) -> Vec<f64> {
+    let n: u64 = x.len()
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let acc: f64 = 0.0
+    for i in 0..n {
+        acc += x[i]
+        out[i] = acc
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let n: u64 = 20_000_000
+    let x: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        x.push((i % 100).to_f64() * 0.1)
+    }
+    // Warmup
+    let _ = run_push(x)
+    let _ = run_filled(x)
+    let t0: u64 = std.perf.now_ns()
+    let a = run_push(x)
+    let t1: u64 = std.perf.now_ns()
+    let b = run_filled(x)
+    let t2: u64 = std.perf.now_ns()
+    let sum: f64 = a[n - 1] + b[n - 1]
+    let out = std.bytes.Bytes.new()
+    out.push_str("push_ms=")
+    out.push_u64((t1 - t0) / 1_000_000)
+    out.push_str(" filled_ms=")
+    out.push_u64((t2 - t1) / 1_000_000)
+    out.push_str(" check=")
+    out.push_u64(sum.to_bits())
+    out.push_byte(10u8)
+    try { std.sys.Stdio.write_out(out.view_of())?; 0u8 } catch { _ => 1u8 }
+}

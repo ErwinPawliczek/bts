@@ -121,6 +121,7 @@ priv fn grow(mut ix: KeyIndex) {
     ix.mask = mask
 }
 
+@cold
 priv fn add_group(mut ix: KeyIndex, h: u64, k: i64, row: u64) -> u32 {
     let g: u32 = ix.reps.len().to_u32()
     ix.hashes.push(h)
@@ -165,6 +166,7 @@ priv fn bools_as_i64(v: [bool]) -> Vec<i64> {
     [if b { 1i64 } else { 0i64 } for b in v]
 }
 
+@overflow(wrap)
 priv fn intern_ints_range(mut ix: KeyIndex, v: [i64], validity: Option<NullBitmap>, a: u64, b: u64, null_group: bool, mut gids: Vec<u32>) {
     let has_nulls: bool = validity.is_some()
     for i in a..b {
@@ -227,6 +229,7 @@ priv fn intern_bools_range(mut ix: KeyIndex, v: [bool], validity: Option<NullBit
     }
 }
 
+@overflow(wrap)
 priv fn intern_strs_range(mut ix: KeyIndex, sc: StringCol, validity: Option<NullBitmap>, a: u64, b: u64, null_group: bool, mut gids: Vec<u32>) {
     let has_nulls: bool = validity.is_some()
     for i in a..b {
@@ -456,6 +459,7 @@ pub fn KeyIndex.probe_par(ix: KeyIndex, build: Column, probe: Column, threads: u
     out
 }
 
+@overflow(wrap)
 priv fn probe_ints_range(ix: KeyIndex, v: [i64], validity: Option<NullBitmap>, a: u64, b: u64, mut out: Vec<u32>) {
     let has_nulls: bool = validity.is_some()
     for i in a..b {
@@ -506,6 +510,7 @@ priv fn probe_bools_range(ix: KeyIndex, v: [bool], validity: Option<NullBitmap>,
     }
 }
 
+@overflow(wrap)
 priv fn probe_strs_range(ix: KeyIndex, bs: StringCol, ps: StringCol, validity: Option<NullBitmap>, a: u64, b: u64, mut out: Vec<u32>) {
     let has_nulls: bool = validity.is_some()
     for i in a..b {

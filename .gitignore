@@ -4,6 +4,7 @@
 .claude/
 .claude-logs/
 .blood/
+**/.blood/
 bench/data/
 bench/tmp/
 bench/bin/

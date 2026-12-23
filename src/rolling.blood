@@ -101,140 +101,171 @@ pub struct RollResult {
     pub valid: Vec<bool>,
 }
 
-/// End of the block that starts at `bs` within segment end `b`.
-@inline
-priv fn block_end(bs: u64, b: u64, w: u64) -> u64 {
-    if b - bs > w { bs + w } else { b }
-}
-
-/// Rolling min over `x[a..b]` into `out[a..b]` (values must not be NaN).
+/// Rolling min over `x[a..b]`, appending `b - a` results to `out` (values must not be NaN).
+/// Uses a single L1-cached suffix buffer `suf` of size `min(w, b - a)` instead of `O(N)`.
+@overflow(wrap)
 priv fn vhgw_min(x: [f64], a: u64, b: u64, w: u64, mut suf: Vec<f64>, mut out: Vec<f64>) {
-    let bs: u64 = a
-    while bs < b {
-        let be: u64 = block_end(bs, b, w)
-        let m: f64 = std.f64.INFINITY
-        let k: u64 = be
-        while k > bs {
-            k -= 1
-            let v: f64 = x[k]
-            if v < m {
-                m = v
-            }
-            suf[k] = m
-        }
-        bs = be
-    }
-    let first_end: u64 = block_end(a, b, w)
+    let seg: [f64] = x[a..b]
+    let len: u64 = seg.len()
+    let first_end: u64 = if len > w { w } else { len }
     let pre: f64 = std.f64.INFINITY
-    for i in a..first_end {
-        let v: f64 = x[i]
-        if v < pre {
-            pre = v
-        }
-        out[i] = pre
+    for i in 0..first_end {
+        let v: f64 = seg[i]
+        if v < pre { pre = v }
+        out.push(pre)
     }
-    bs = first_end
-    while bs < b {
-        let be: u64 = block_end(bs, b, w)
+    if first_end == len {
+        return
+    }
+    // Suffix of block 0 [0..w).
+    let m: f64 = std.f64.INFINITY
+    let k: u64 = w
+    while k > 0 {
+        k -= 1
+        let v: f64 = seg[k]
+        if v < m { m = v }
+        suf[k] = m
+    }
+    let bs: u64 = w
+    while bs < len {
+        let blen: u64 = if len - bs > w { w } else { len - bs }
+        let blk: [f64] = seg[bs..(bs + blen)]
+        let split: u64 = if blen == w { w - 1 } else { blen }
         pre = std.f64.INFINITY
-        for i in bs..be {
-            let v: f64 = x[i]
-            if v < pre {
-                pre = v
-            }
-            let s: f64 = suf[i + 1 - w]
-            out[i] = if s < pre { s } else { pre }
+        for j in 0..split {
+            let v: f64 = blk[j]
+            if v < pre { pre = v }
+            let s: f64 = suf[j + 1]
+            out.push(if s < pre { s } else { pre })
         }
-        bs = be
+        if split < blen {
+            let v: f64 = blk[split]
+            if v < pre { pre = v }
+            out.push(pre)
+        }
+        bs += blen
+        if bs < len {
+            m = std.f64.INFINITY
+            k = blen
+            while k > 0 {
+                k -= 1
+                let v: f64 = blk[k]
+                if v < m { m = v }
+                suf[k] = m
+            }
+        }
     }
 }
 
-/// Rolling max over `x[a..b]` into `out[a..b]` (values must not be NaN).
+/// Rolling max over `x[a..b]`, appending `b - a` results to `out` (values must not be NaN).
+@overflow(wrap)
 priv fn vhgw_max(x: [f64], a: u64, b: u64, w: u64, mut suf: Vec<f64>, mut out: Vec<f64>) {
-    let bs: u64 = a
-    while bs < b {
-        let be: u64 = block_end(bs, b, w)
-        let m: f64 = std.f64.NEG_INFINITY
-        let k: u64 = be
-        while k > bs {
-            k -= 1
-            let v: f64 = x[k]
-            if v > m {
-                m = v
-            }
-            suf[k] = m
-        }
-        bs = be
-    }
-    let first_end: u64 = block_end(a, b, w)
+    let seg: [f64] = x[a..b]
+    let len: u64 = seg.len()
+    let first_end: u64 = if len > w { w } else { len }
     let pre: f64 = std.f64.NEG_INFINITY
-    for i in a..first_end {
-        let v: f64 = x[i]
-        if v > pre {
-            pre = v
-        }
-        out[i] = pre
+    for i in 0..first_end {
+        let v: f64 = seg[i]
+        if v > pre { pre = v }
+        out.push(pre)
     }
-    bs = first_end
-    while bs < b {
-        let be: u64 = block_end(bs, b, w)
+    if first_end == len {
+        return
+    }
+    let m: f64 = std.f64.NEG_INFINITY
+    let k: u64 = w
+    while k > 0 {
+        k -= 1
+        let v: f64 = seg[k]
+        if v > m { m = v }
+        suf[k] = m
+    }
+    let bs: u64 = w
+    while bs < len {
+        let blen: u64 = if len - bs > w { w } else { len - bs }
+        let blk: [f64] = seg[bs..(bs + blen)]
+        let split: u64 = if blen == w { w - 1 } else { blen }
         pre = std.f64.NEG_INFINITY
-        for i in bs..be {
-            let v: f64 = x[i]
-            if v > pre {
-                pre = v
-            }
-            let s: f64 = suf[i + 1 - w]
-            out[i] = if s > pre { s } else { pre }
+        for j in 0..split {
+            let v: f64 = blk[j]
+            if v > pre { pre = v }
+            let s: f64 = suf[j + 1]
+            out.push(if s > pre { s } else { pre })
         }
-        bs = be
+        if split < blen {
+            let v: f64 = blk[split]
+            if v > pre { pre = v }
+            out.push(pre)
+        }
+        bs += blen
+        if bs < len {
+            m = std.f64.NEG_INFINITY
+            k = blen
+            while k > 0 {
+                k -= 1
+                let v: f64 = blk[k]
+                if v > m { m = v }
+                suf[k] = m
+            }
+        }
     }
 }
 
-/// Rolling sum over `x[a..b]` into `out[a..b]`: suffix sum of the window's first block plus
-/// prefix sum of its last block (a window that is exactly one block is that block's prefix).
+/// Rolling sum over `x[a..b]`, appending `b - a` results to `out`: suffix sum of the window's
+/// first block plus prefix sum of its last block, using a single L1-cached suffix buffer of size `w`.
+@overflow(wrap)
 priv fn block_sum(x: [f64], a: u64, b: u64, w: u64, mut suf: Vec<f64>, mut out: Vec<f64>) {
-    let bs: u64 = a
-    while bs < b {
-        let be: u64 = block_end(bs, b, w)
-        let s: f64 = 0.0
-        let k: u64 = be
-        while k > bs {
-            k -= 1
-            s += x[k]
-            suf[k] = s
-        }
-        bs = be
-    }
-    let first_end: u64 = block_end(a, b, w)
+    let seg: [f64] = x[a..b]
+    let len: u64 = seg.len()
+    let first_end: u64 = if len > w { w } else { len }
     let pre: f64 = 0.0
-    for i in a..first_end {
-        pre += x[i]
-        out[i] = pre
+    for i in 0..first_end {
+        pre += seg[i]
+        out.push(pre)
     }
-    bs = first_end
-    while bs < b {
-        let be: u64 = block_end(bs, b, w)
-        // The last row of a full block has a window equal to the block itself.
-        let split: u64 = if be == bs + w { be - 1 } else { be }
+    if first_end == len {
+        return
+    }
+    let s: f64 = 0.0
+    let k: u64 = w
+    while k > 0 {
+        k -= 1
+        s += seg[k]
+        suf[k] = s
+    }
+    let bs: u64 = w
+    while bs < len {
+        let blen: u64 = if len - bs > w { w } else { len - bs }
+        let blk: [f64] = seg[bs..(bs + blen)]
+        let split: u64 = if blen == w { w - 1 } else { blen }
         pre = 0.0
-        for i in bs..split {
-            pre += x[i]
-            out[i] = suf[i + 1 - w] + pre
+        for j in 0..split {
+            pre += blk[j]
+            out.push(suf[j + 1] + pre)
         }
-        if split < be {
-            pre += x[split]
-            out[split] = pre
+        if split < blen {
+            pre += blk[split]
+            out.push(pre)
         }
-        bs = be
+        bs += blen
+        if bs < len {
+            s = 0.0
+            k = blen
+            while k > 0 {
+                k -= 1
+                s += blk[k]
+                suf[k] = s
+            }
+        }
     }
 }
 
 /// Run `op`'s block kernel over each segment of `x` (no NaN allowed in `x`).
 priv fn run_kernel(op: RollOp, x: [f64], segs: [u64], w: u64) -> Vec<f64> {
     let n: u64 = x.len()
-    let out: Vec<f64> = Vec.filled(n, 0.0)
-    let suf: Vec<f64> = Vec.filled(n, 0.0)
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let suf_len: u64 = if w < n { w } else { n }
+    let suf: Vec<f64> = Vec.filled(suf_len, 0.0)
     for k in 0..(segs.len() - 1) {
         let a: u64 = segs[k]
         let b: u64 = segs[k + 1]

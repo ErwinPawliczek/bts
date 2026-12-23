@@ -260,6 +260,7 @@ pub fn asof_indices(lts: [i64], lvalid: Option<NullBitmap>, rts: [i64], rvalid: 
 
 /// Global merge with keys: `lg`/`rg` are group ids (`NO_GROUP` never matches). Both sides'
 /// non-null timestamps must be non-decreasing globally (keys may interleave).
+@overflow(wrap)
 pub fn asof_indices_by(lts: [i64], lvalid: Option<NullBitmap>, lg: [u32], rts: [i64], rvalid: Option<NullBitmap>, rg: [u32], groups: u64) -> Vec<i64> {
     let n: u64 = lts.len()
     let m: u64 = rts.len()

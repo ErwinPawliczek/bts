@@ -11,20 +11,6 @@
 ///   [[decode_parquet_par]] + [[bars_par]] so sorting and error messages match identically.
 namespace bts
 
-priv fn f64_values(c: Column) -> view Vec<f64> from { c } fails { BtsError } {
-    match c.data {
-        .Float64 { v } => v,
-        .Int64 { .. } | .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "expected f64 column" },
-    }
-}
-
-priv fn i64_values(c: Column) -> view Vec<i64> from { c } fails { BtsError } {
-    match c.data {
-        .Int64 { v } => v,
-        .Float64 { .. } | .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "expected i64 column" },
-    }
-}
-
 priv struct RgBars {
     priv key_cols: Vec<Column>,
     priv groups: u64,
@@ -35,6 +21,7 @@ priv struct RgBars {
     priv unsorted: bool,
 }
 
+@overflow(wrap)
 priv fn bar_pass_rg(
     ts: [i64],
     tvalid: Option<NullBitmap>,
@@ -70,34 +57,36 @@ priv fn bar_pass_rg(
             first_ts[g] = t
             last_ts[g] = t
         }
-        let b: i64 = bucket_start(t, w)
-        if !st.active[g] || st.cur[g] != b {
-            if st.active[g] {
-                flush_bar(mut st, g)
+        if !st.run[g].active || t.to_u64().wrapping_sub(st.run[g].cur.to_u64()) >= w.to_u64() {
+            let b: i64 = bucket_start(t, w)
+            if !st.run[g].active || st.run[g].cur != b {
+                if st.run[g].active {
+                    flush_bar(mut st, g)
+                }
+                start_bar(mut st, g, b)
             }
-            start_bar(mut st, g, b)
         }
-        st.cnt[g] += 1
+        st.run[g].cnt += 1
         let p: f64 = px[i]
         if !p.is_nan() {
-            if st.has_px[g] {
-                if p > st.high[g] { st.high[g] = p }
-                if p < st.low[g] { st.low[g] = p }
+            if st.run[g].has_px {
+                if p > st.run[g].high { st.run[g].high = p }
+                if p < st.run[g].low { st.run[g].low = p }
             } else {
-                st.open[g] = p
-                st.high[g] = p
-                st.low[g] = p
-                st.has_px[g] = true
+                st.run[g].open = p
+                st.run[g].high = p
+                st.run[g].low = p
+                st.run[g].has_px = true
             }
-            st.close[g] = p
+            st.run[g].close = p
         }
         match kind {
             .NoVolume => {},
             .Float => {
                 let v: f64 = vf[i]
                 if !v.is_nan() {
-                    st.vf[g] += v
-                    st.has_v[g] = true
+                    st.run[g].vf += v
+                    st.run[g].has_v = true
                 }
             },
             .Int => {
@@ -106,20 +95,20 @@ priv fn bar_pass_rg(
                     .None => true,
                 }
                 if ok {
-                    let a: i64 = st.vi[g]
+                    let a: i64 = st.run[g].vi
                     let x: i64 = vi[i]
                     let s: i64 = a.wrapping_add(x)
                     if ((a ^ s) & (x ^ s)) < 0 {
                         st.overflow = true
                     }
-                    st.vi[g] = s
-                    st.has_v[g] = true
+                    st.run[g].vi = s
+                    st.run[g].has_v = true
                 }
             },
         }
     }
     for g in 0..groups {
-        if st.active[g] {
+        if st.run[g].active {
             flush_bar(mut st, g)
         }
     }
