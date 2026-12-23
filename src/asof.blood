@@ -42,6 +42,8 @@ pub struct AsofOptions {
     /// `500us`; timestamp times only) or integer ticks of the (unified) time unit. `"0"` allows
     /// exact matches only; empty means no limit. A match farther away gives nulls.
     pub tolerance: str = ""
+    /// Worker threads (`1` = inline, no pool).
+    pub threads: u64 = 1
 }
 
 /// Which right row an as-of join picks for a left time `t`.
@@ -361,6 +363,251 @@ pub fn asof_indices_grouped(lts: [i64], lvalid: Option<NullBitmap>, lg: [u32], r
     out
 }
 
+/// Smallest index `k` in `0..v.len()` such that `v[k] > t` (binary search on sorted `v`).
+priv fn upper_bound_i64(v: [i64], t: i64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = v.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if v[mid] <= t {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Backward merge for left slice `[a, b)` against non-null sorted `rts`.
+priv fn merge_plain_range(lts: [i64], lvalid: Option<NullBitmap>, rts: [i64], a: u64, b: u64) -> Vec<i64> {
+    let m: u64 = rts.len()
+    let len: u64 = b - a
+    let out: Vec<i64> = Vec.filled(len, -1i64)
+    if len == 0 || m == 0 {
+        return out
+    }
+    let has_lnull: bool = lvalid.is_some()
+    let first: u64 = a
+    while first < b && has_lnull && lvalid is .Some(lb) && lb.is_null(first) {
+        first += 1
+    }
+    if first >= b {
+        return out
+    }
+    let j: u64 = upper_bound_i64(rts, lts[first])
+    for i in first..b {
+        if has_lnull && lvalid is .Some(lb) && lb.is_null(i) {
+            continue
+        }
+        let t: i64 = lts[i]
+        while j < m && rts[j] <= t {
+            j += 1
+        }
+        if j > 0 {
+            out[i - a] = (j - 1).to_i64()
+        }
+    }
+    out
+}
+
+/// Parallel backward as-of match without keys.
+priv fn asof_indices_par(lts: [i64], lvalid: Option<NullBitmap>, rts: [i64], rvalid: Option<NullBitmap>, threads: u64) -> Vec<i64> needs { std.tasks.Tasks } {
+    if threads <= 1 || lts.len() < 65536 {
+        return asof_indices(lts, lvalid, rts, rvalid)
+    }
+    let n: u64 = lts.len()
+    let bounds: Vec<u64> = split_even(n, threads)
+    match rvalid {
+        .None => {
+            let parts: Vec<Vec<i64>> = par_indexed(threads, threads, |p: u64| -> Vec<i64> {
+                merge_plain_range(lts, lvalid, rts, bounds[p], bounds[p + 1])
+            })
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for part in move parts {
+                out.append_move(move part)
+            }
+            out
+        },
+        .Some(bm) => {
+            let c = compact_valid(rts, bm)
+            let parts: Vec<Vec<i64>> = par_indexed(threads, threads, |p: u64| -> Vec<i64> {
+                merge_plain_range(lts, lvalid, c.ts, bounds[p], bounds[p + 1])
+            })
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for part in move parts {
+                out.append_move(move part)
+            }
+            uncompact(mut out, c.rows)
+            out
+        },
+    }
+}
+
+/// Match one group's sorted left timestamps `lvals[la..lb]` against sorted right timestamps
+/// `rvals[ra..rb]` (with original right row numbers `rrows[ra..rb]`) for any `direction`.
+priv fn match_group_directed(
+    lvals: [i64], la: u64, lb: u64,
+    rvals: [i64], rrows: [u64], ra: u64, rb: u64,
+    direction: AsofDirection,
+    mut out: Vec<i64>,
+) {
+    let len: u64 = lb - la
+    if ra == rb {
+        for _k in 0..len {
+            out.push(-1i64)
+        }
+        return
+    }
+    match direction {
+        .Backward => {
+            let p: u64 = ra
+            for k in la..lb {
+                let t: i64 = lvals[k]
+                while p < rb && rvals[p] <= t {
+                    p += 1
+                }
+                if p > ra {
+                    out.push(rrows[p - 1].to_i64())
+                } else {
+                    out.push(-1i64)
+                }
+            }
+        },
+        .Forward => {
+            let p: u64 = ra
+            for k in la..lb {
+                let t: i64 = lvals[k]
+                while p < rb && rvals[p] < t {
+                    p += 1
+                }
+                if p < rb {
+                    out.push(rrows[p].to_i64())
+                } else {
+                    out.push(-1i64)
+                }
+            }
+        },
+        .Nearest => {
+            let p: u64 = ra
+            for k in la..lb {
+                let t: i64 = lvals[k]
+                while p < rb && rvals[p] < t {
+                    p += 1
+                }
+                if p == rb {
+                    out.push(rrows[p - 1].to_i64())
+                } else if p == ra {
+                    let q: u64 = p
+                    while q + 1 < rb && rvals[q + 1] == rvals[p] {
+                        q += 1
+                    }
+                    out.push(rrows[q].to_i64())
+                } else {
+                    let db: u64 = time_distance(t, rvals[p - 1])
+                    let df: u64 = time_distance(rvals[p], t)
+                    if db < df {
+                        out.push(rrows[p - 1].to_i64())
+                    } else {
+                        let q: u64 = p
+                        while q + 1 < rb && rvals[q + 1] == rvals[p] {
+                            q += 1
+                        }
+                        out.push(rrows[q].to_i64())
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Parallel per-key as-of match for any direction.
+priv fn asof_indices_grouped_par(
+    lts: [i64], lvalid: Option<NullBitmap>, lg: [u32],
+    rts: [i64], rvalid: Option<NullBitmap>, rg: [u32],
+    groups: u64, direction: AsofDirection, threads: u64,
+) -> Vec<i64> needs { std.tasks.Tasks } {
+    let n: u64 = lts.len()
+    let m: u64 = rts.len()
+    if threads <= 1 || groups <= 1 || n < 65536 {
+        return if direction != .Backward {
+            asof_indices_directed(lts, lvalid, lg, rts, rvalid, rg, groups, direction)
+        } else if first_unsorted(lts, lvalid).is_none() && first_unsorted(rts, rvalid).is_none() {
+            asof_indices_by(lts, lvalid, lg, rts, rvalid, rg, groups)
+        } else {
+            asof_indices_grouped(lts, lvalid, lg, rts, rvalid, rg, groups)
+        }
+    }
+    let has_lnull: bool = lvalid.is_some()
+    let has_rnull: bool = rvalid.is_some()
+    // Bucket right rows by group.
+    let rstart: Vec<u64> = Vec.filled(groups + 1, 0u64)
+    for j in 0..m {
+        let g: u32 = rg[j]
+        if g == NO_GROUP { continue }
+        if has_rnull && rvalid is .Some(rb) && rb.is_null(j) { continue }
+        rstart[g.to_u64() + 1] += 1
+    }
+    for g in 0..groups {
+        rstart[g + 1] += rstart[g]
+    }
+    let rcur: Vec<u64> = rstart.clone()
+    let rrows: Vec<u64> = Vec.filled(rstart[groups], 0u64)
+    let rvals: Vec<i64> = Vec.filled(rstart[groups], 0i64)
+    for j in 0..m {
+        let g: u32 = rg[j]
+        if g == NO_GROUP { continue }
+        if has_rnull && rvalid is .Some(rb) && rb.is_null(j) { continue }
+        let p: u64 = rcur[g.to_u64()]
+        rrows[p] = j
+        rvals[p] = rts[j]
+        rcur[g.to_u64()] = p + 1
+    }
+    // Bucket left rows by group.
+    let lstart: Vec<u64> = Vec.filled(groups + 1, 0u64)
+    for i in 0..n {
+        let g: u32 = lg[i]
+        if g == NO_GROUP { continue }
+        if has_lnull && lvalid is .Some(lb) && lb.is_null(i) { continue }
+        lstart[g.to_u64() + 1] += 1
+    }
+    for g in 0..groups {
+        lstart[g + 1] += lstart[g]
+    }
+    let lcur: Vec<u64> = lstart.clone()
+    let lrows: Vec<u64> = Vec.filled(lstart[groups], 0u64)
+    let lvals: Vec<i64> = Vec.filled(lstart[groups], 0i64)
+    for i in 0..n {
+        let g: u32 = lg[i]
+        if g == NO_GROUP { continue }
+        if has_lnull && lvalid is .Some(lb) && lb.is_null(i) { continue }
+        let p: u64 = lcur[g.to_u64()]
+        lrows[p] = i
+        lvals[p] = lts[i]
+        lcur[g.to_u64()] = p + 1
+    }
+    let parts: u64 = if threads < groups { threads } else { groups }
+    let gb: Vec<u64> = split_even(groups, parts)
+    let sub: Vec<Vec<i64>> = par_indexed(threads, parts, |p: u64| -> Vec<i64> {
+        let g_lo: u64 = gb[p]
+        let g_hi: u64 = gb[p + 1]
+        let count: u64 = lstart[g_hi] - lstart[g_lo]
+        let res: Vec<i64> = Vec.with_capacity(count)
+        for g in g_lo..g_hi {
+            match_group_directed(lvals, lstart[g], lstart[g + 1], rvals, rrows, rstart[g], rstart[g + 1], direction, mut res)
+        }
+        res
+    })
+    let out: Vec<i64> = Vec.filled(n, -1i64)
+    let k: u64 = 0
+    for part in move sub {
+        for matched in part {
+            out[lrows[k]] = matched
+            k += 1
+        }
+    }
+    out
+}
+
 /// Fail unless both time columns are timestamps (of the same unit, after
 /// [[unify_time_units]]) or both `Int64`.
 priv fn check_time_types(l: Column, r: Column) fails { BtsError } {
@@ -485,6 +732,126 @@ pub fn asof_join(move left: Table, move right: Table, opts: AsofOptions) -> Tabl
             name = "$name${opts.suffix}"
         }
         out.push_column(Column { name: name, ..c })?
+    }
+    out
+}
+
+/// Parallel variant of [[asof_join]] using `opts.threads` threads.
+pub fn asof_join_par(move left: Table, move right: Table, opts: AsofOptions) -> Table needs { std.tasks.Tasks } fails { BtsError } {
+    if opts.threads <= 1 {
+        return asof_join(move left, move right, opts)?
+    }
+    let right_on: str = if opts.right_on.is_empty() { opts.on.clone() } else { opts.right_on.clone() }
+    unify_time_units(mut left, opts.on, "left", mut right, right_on, "right")?
+    let keys: Vec<str> = key_names(opts.by)?
+    for kn in keys {
+        unify_time_units(mut left, kn, "left", mut right, kn, "right")?
+    }
+    check_time_types(left.col(opts.on)?, right.col(right_on)?)?
+    let tol: Option<u64> = if opts.tolerance.is_empty() {
+        .None
+    } else {
+        .Some(parse_duration(opts.tolerance, left.col(opts.on)?.col_type(), "--tolerance", true)?.to_u64())
+    }
+    let no_groups: Vec<u32> = []
+    let idx: Vec<i64> = if keys.is_empty() {
+        if unsorted_row(left, opts.on)? is .Some(row) {
+            if !opts.sort {
+                fail unsorted_error("left", left.col(opts.on)?, row, no_groups, "")
+            }
+            left = Table.sorted_by_time(move left, opts.on)?
+        }
+        if unsorted_row(right, right_on)? is .Some(row) {
+            if !opts.sort {
+                fail unsorted_error("right", right.col(right_on)?, row, no_groups, "")
+            }
+            right = Table.sorted_by_time(move right, right_on)?
+        }
+        let lc = left.col(opts.on)?
+        let rc = right.col(right_on)?
+        let no_keys: Vec<u32> = []
+        match opts.direction {
+            .Backward => asof_indices_par(time_values(lc)?.view_of(), lc.validity, time_values(rc)?.view_of(), rc.validity, opts.threads),
+            .Forward | .Nearest => asof_indices_directed(time_values(lc)?.view_of(), lc.validity, no_keys, time_values(rc)?.view_of(), rc.validity, no_keys, 1, opts.direction),
+        }
+    } else {
+        let rg = MultiKeyIndex.build(right, keys, false)?
+        let groups: u64 = rg.index.len()
+        let rbad: Option<u64> = unsorted_row_in_groups(right, right_on, rg.gids, groups)?
+        if rbad is .Some(row) {
+            if !opts.sort {
+                let key: str = rg.index.describe(right, rg.gids[row])?
+                fail unsorted_error("right", right.col(right_on)?, row, rg.gids, key)
+            }
+            right = Table.sorted_by_time(move right, right_on)?
+            rg = MultiKeyIndex.build(right, keys, false)?
+        }
+        let lg: Vec<u32> = rg.index.probe(right, left)?
+        let lbad: Option<u64> = unsorted_row_in_groups(left, opts.on, lg, groups)?
+        if lbad is .Some(row) {
+            if !opts.sort {
+                let key: str = rg.index.describe(right, lg[row])?
+                fail unsorted_error("left", left.col(opts.on)?, row, lg, key)
+            }
+            left = Table.sorted_by_time(move left, opts.on)?
+            lg = rg.index.probe(right, left)?
+        }
+        let lc = left.col(opts.on)?
+        let rc = right.col(right_on)?
+        let lts: [i64] = time_values(lc)?.view_of()
+        let rts: [i64] = time_values(rc)?.view_of()
+        asof_indices_grouped_par(lts, lc.validity, lg, rts, rc.validity, rg.gids, groups, opts.direction, opts.threads)
+    }
+    if tol is .Some(tl) {
+        let lts: [i64] = time_values(left.col(opts.on)?)?.view_of()
+        let rts: [i64] = time_values(right.col(right_on)?)?.view_of()
+        apply_tolerance(mut idx, lts, rts, tl)
+    }
+    let lnames: Vec<str> = if opts.left_cols.is_empty() { left.names() } else { opts.left_cols.clone() }
+    let rnames: Vec<str> = if opts.right_cols.is_empty() {
+        let all: Vec<str> = Vec.new()
+        for nm in move right.names() {
+            if !keys.contains(nm) {
+                all.push(nm)
+            }
+        }
+        all
+    } else {
+        opts.right_cols.clone()
+    }
+    let out = Table.select(move left, lnames)?
+    if rnames.len() > 1 && opts.threads > 1 {
+        let rcols_res: Vec<Result<Column, BtsError>> = par_indexed(opts.threads, rnames.len(), |k: u64| -> Result<Column, BtsError> {
+            try {
+                .Ok(right.col(rnames[k])?.take_or_null(idx))
+            } catch {
+                err => .Err(err),
+            }
+        })
+        let k: u64 = 0
+        for r in move rcols_res {
+            let rn: str = rnames[k].clone()
+            k += 1
+            match move r {
+                .Ok(c) => {
+                    let name: str = rn
+                    while out.col_index(name).is_some() {
+                        name = "$name${opts.suffix}"
+                    }
+                    out.push_column(Column { name: name, ..c })?
+                },
+                .Err(e) => fail e,
+            }
+        }
+    } else {
+        for rn in rnames {
+            let c = right.col(rn)?.take_or_null(idx)
+            let name: str = rn.clone()
+            while out.col_index(name).is_some() {
+                name = "$name${opts.suffix}"
+            }
+            out.push_column(Column { name: name, ..c })?
+        }
     }
     out
 }

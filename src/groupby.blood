@@ -139,6 +139,8 @@ pub struct GroupByOptions {
     pub ops: Vec<AggOp> = []
     /// Further aggregates of any columns, in output order.
     pub aggs: Vec<AggSpec> = []
+    /// Worker threads (`1` = inline, no pool).
+    pub threads: u64 = 1
 }
 
 /// Per-group numeric accumulators (one slot per group id).
@@ -437,6 +439,226 @@ priv fn groupby_specs(opts: GroupByOptions) -> Vec<AggSpec> fails { BtsError } {
         fail BtsError.Invalid { msg: "group-by needs at least one aggregate" }
     }
     specs
+}
+
+/// Accumulate f64 values only for groups in `[lo, hi)`, storing at local index `g - lo`.
+priv fn accumulate_f64_range(gids: [u32], v: [f64], validity: Option<NullBitmap>, lo: u64, hi: u64) -> Accum {
+    let acc = new_accum(hi - lo)
+    let has_nulls: bool = validity.is_some()
+    let lo32: u32 = lo.to_u32()
+    let hi32: u32 = hi.to_u32()
+    for i in 0..v.len() {
+        let gid: u32 = gids[i]
+        if gid < lo32 || gid >= hi32 {
+            continue
+        }
+        if has_nulls && validity is .Some(bm) && bm.is_null(i) {
+            continue
+        }
+        let x: f64 = v[i]
+        if x.is_nan() {
+            continue
+        }
+        let g: u64 = gid.to_u64() - lo
+        acc.cnt[g] += 1
+        acc.fsum[g] += x
+        if x < acc.fmin[g] {
+            acc.fmin[g] = x
+        }
+        if x > acc.fmax[g] {
+            acc.fmax[g] = x
+        }
+    }
+    acc
+}
+
+/// Accumulate i64 values only for groups in `[lo, hi)`, storing at local index `g - lo`.
+priv fn accumulate_i64_range(gids: [u32], v: [i64], validity: Option<NullBitmap>, lo: u64, hi: u64) -> Accum {
+    let acc = new_accum(hi - lo)
+    let has_nulls: bool = validity.is_some()
+    let lo32: u32 = lo.to_u32()
+    let hi32: u32 = hi.to_u32()
+    for i in 0..v.len() {
+        let gid: u32 = gids[i]
+        if gid < lo32 || gid >= hi32 {
+            continue
+        }
+        if has_nulls && validity is .Some(bm) && bm.is_null(i) {
+            continue
+        }
+        let x: i64 = v[i]
+        let g: u64 = gid.to_u64() - lo
+        acc.cnt[g] += 1
+        let a: i64 = acc.isum[g]
+        let s: i64 = a.wrapping_add(x)
+        if ((a ^ s) & (x ^ s)) < 0 {
+            acc.overflow = true
+        }
+        acc.isum[g] = s
+        acc.fsum[g] += x.to_f64()
+        if x < acc.imin[g] {
+            acc.imin[g] = x
+        }
+        if x > acc.imax[g] {
+            acc.imax[g] = x
+        }
+    }
+    acc
+}
+
+priv fn concat_accums(move parts: Vec<Accum>, groups: u64) -> Accum {
+    let out = Accum {
+        cnt: Vec.with_capacity(groups),
+        fsum: Vec.with_capacity(groups),
+        isum: Vec.with_capacity(groups),
+        fmin: Vec.with_capacity(groups),
+        fmax: Vec.with_capacity(groups),
+        imin: Vec.with_capacity(groups),
+        imax: Vec.with_capacity(groups),
+        overflow: false,
+    }
+    for p in move parts {
+        let Accum { cnt, fsum, isum, fmin, fmax, imin, imax, overflow } = move p
+        if overflow {
+            out.overflow = true
+        }
+        out.cnt.append_move(move cnt)
+        out.fsum.append_move(move fsum)
+        out.isum.append_move(move isum)
+        out.fmin.append_move(move fmin)
+        out.fmax.append_move(move fmax)
+        out.imin.append_move(move imin)
+        out.imax.append_move(move imax)
+    }
+    out
+}
+
+/// Parallel variant of [[aggregate]]: partitions groups across `threads` so each group's rows
+/// are processed in exact input order (bit-for-bit identical to 1 thread).
+pub fn aggregate_par(t: Table, specs: [AggSpec], gids: [u32], groups: u64, order: [u32], threads: u64) -> Vec<Column> needs { std.tasks.Tasks } fails { BtsError } {
+    if threads <= 1 || groups <= 1 || gids.len() < 65536 {
+        return aggregate(t, specs, gids, groups, order)?
+    }
+    let parts: u64 = if threads < groups { threads } else { groups }
+    let bounds: Vec<u64> = split_even(groups, parts)
+    let slots: Vec<Option<Column>> = Vec.with_capacity(specs.len())
+    for _k in 0..specs.len() {
+        slots.push(.None)
+    }
+    let seen: Vec<str> = Vec.new()
+    for s in specs {
+        if seen.contains(s.col) {
+            continue
+        }
+        seen.push(s.col.clone())
+        let c = t.col(s.col)?
+        let is_int: bool = c.data is .Int64 { .. }
+        let numeric: bool = is_int || c.data is .Float64 { .. }
+        let need_acc: bool = false
+        let need_pick: bool = false
+        let need_minmax: bool = false
+        let sums: bool = false
+        for o in specs {
+            if o.col != s.col {
+                continue
+            }
+            match o.op {
+                .Sum | .Mean => {
+                    if !numeric {
+                        fail BtsError.Unsupported { msg: "${o.op.label()} needs a numeric column (i64 or f64); '${c.name}' is ${c.col_type().label()}" }
+                    }
+                    need_acc = true
+                    if o.op == .Sum {
+                        sums = true
+                    }
+                },
+                .Count | .Min | .Max => if numeric {
+                    need_acc = true
+                } else {
+                    need_pick = true
+                    if o.op != .Count {
+                        need_minmax = true
+                    }
+                },
+                .First | .Last => need_pick = true,
+            }
+        }
+        let acc: Accum = if need_acc {
+            match c.data {
+                .Float64 { v } => {
+                    let sub: Vec<Accum> = par_indexed(threads, parts, |p: u64| -> Accum {
+                        accumulate_f64_range(gids, v, c.validity, bounds[p], bounds[p + 1])
+                    })
+                    concat_accums(move sub, groups)
+                },
+                .Int64 { v } => {
+                    let sub: Vec<Accum> = par_indexed(threads, parts, |p: u64| -> Accum {
+                        accumulate_i64_range(gids, v, c.validity, bounds[p], bounds[p + 1])
+                    })
+                    concat_accums(move sub, groups)
+                },
+                .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => new_accum(0),
+            }
+        } else {
+            new_accum(0)
+        }
+        if need_acc && is_int && acc.overflow && sums {
+            fail BtsError.Invalid { msg: "integer overflow in sum of '${c.name}'; cast it to f64 first" }
+        }
+        let picks: Picks = if need_pick {
+            pick_rows(c, gids, groups, need_minmax)
+        } else {
+            Picks { first: [], last: [], min: [], max: [], cnt: [] }
+        }
+        for k in 0..specs.len() {
+            let o = specs[k]
+            if o.col != s.col {
+                continue
+            }
+            let name: str = o.output_name()
+            let col: Column = match o.op {
+                .First => gather_picked(c, picks.first, order, name),
+                .Last => gather_picked(c, picks.last, order, name),
+                .Min => if numeric { numeric_output(acc, o.op, is_int, order, name)? } else { gather_picked(c, picks.min, order, name) },
+                .Max => if numeric { numeric_output(acc, o.op, is_int, order, name)? } else { gather_picked(c, picks.max, order, name) },
+                .Count => if numeric { numeric_output(acc, o.op, is_int, order, name)? } else { Column.from_i64(name, [picks.cnt[g.to_u64()] for g in order]) },
+                .Sum | .Mean => numeric_output(acc, o.op, is_int, order, name)?,
+            }
+            slots[k] = .Some(col)
+        }
+    }
+    let out: Vec<Column> = Vec.with_capacity(specs.len())
+    for slot in move slots {
+        if slot is .Some(c) {
+            out.push(move c)
+        }
+    }
+    out
+}
+
+/// Parallel variant of [[group_by]] using `opts.threads` threads.
+pub fn group_by_par(t: Table, opts: GroupByOptions) -> Table needs { std.tasks.Tasks } fails { BtsError } {
+    if opts.threads <= 1 {
+        return group_by(t, opts)?
+    }
+    let specs: Vec<AggSpec> = groupby_specs(opts)?
+    let keys: Vec<str> = key_names(opts.by)?
+    if keys.is_empty() {
+        fail BtsError.Usage { msg: "group-by needs at least one key column" }
+    }
+    for s in specs {
+        let _ = t.col(s.col)?
+    }
+    let gr = MultiKeyIndex.build(t, keys, true)?
+    let order: Vec<u32> = gr.index.sorted_groups(t)?
+    let out = Table.new()
+    for kc in move gr.index.key_columns(t, order)? {
+        out.push_column(move kc)?
+    }
+    for c in move aggregate_par(t, specs, gr.gids, gr.index.len(), order, opts.threads)? {
+        out.push_column(move c)?
+    }
+    out
 }
 
 /// Group `t` by `opts.by` and aggregate (see [[GroupByOptions]]). Output: the key columns, then

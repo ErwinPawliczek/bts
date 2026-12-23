@@ -23,6 +23,8 @@ pub struct BucketOptions {
     pub by: str = ""
     /// Sort unsorted input (stably, by time) instead of failing.
     pub sort: bool = false
+    /// Worker threads (`1` = inline, no pool).
+    pub threads: u64 = 1
 }
 
 /// Bucketed aggregates of `t` (see [[BucketOptions]]). Output columns: `bucket` (typed like the
@@ -103,6 +105,87 @@ pub fn bucket(move t: Table, opts: BucketOptions) -> Table fails { BtsError } {
         }
     }
     for c in move aggregate(t, opts.aggs, row_group, groups, order)? {
+        out.push_column(move c)?
+    }
+    out
+}
+
+/// Parallel variant of [[bucket]] using `opts.threads` threads.
+pub fn bucket_par(move t: Table, opts: BucketOptions) -> Table needs { std.tasks.Tasks } fails { BtsError } {
+    if opts.threads <= 1 {
+        return bucket(move t, opts)?
+    }
+    if opts.aggs.is_empty() {
+        fail BtsError.Usage { msg: "bucket needs at least one aggregate (--agg op:column)" }
+    }
+    let ts_type: ColType = t.col(opts.ts)?.col_type()
+    let _ = time_values(t.col(opts.ts)?)?
+    let w: i64 = parse_every(opts.every, ts_type)?
+    for s in opts.aggs {
+        let _ = t.col(s.col)?
+    }
+    let keys: Vec<str> = key_names(opts.by)?
+    let (sorted, grouping) = order_by_time(move t, opts.ts, keys, opts.sort)?
+    t = move sorted
+    let kgroups: u64 = match grouping {
+        .Some(gr) => gr.index.len(),
+        .None => 1,
+    }
+    let tc = t.col(opts.ts)?
+    let tv: [i64] = time_values(tc)?.view_of()
+    let n: u64 = tv.len()
+    let active: Vec<bool> = Vec.filled(kgroups, false)
+    let cur_bucket: Vec<i64> = Vec.filled(kgroups, 0i64)
+    let cur_group: Vec<u32> = Vec.filled(kgroups, 0u32)
+    let o_bucket: Vec<i64> = Vec.new()
+    let o_key: Vec<u32> = Vec.new()
+    let row_group: Vec<u32> = Vec.with_capacity(n)
+    let has_tnull: bool = tc.validity.is_some()
+    for i in 0..n {
+        if has_tnull && tc.validity is .Some(tb) && tb.is_null(i) {
+            row_group.push(NO_GROUP)
+            continue
+        }
+        let b: i64 = bucket_start(tv[i], w)
+        let g: u64 = match grouping {
+            .Some(gr) => gr.gids[i].to_u64(),
+            .None => 0,
+        }
+        if !active[g] || cur_bucket[g] != b {
+            active[g] = true
+            cur_bucket[g] = b
+            cur_group[g] = o_bucket.len().to_u32()
+            o_bucket.push(b)
+            o_key.push(g.to_u32())
+        }
+        row_group.push(cur_group[g])
+    }
+    let groups: u64 = o_bucket.len()
+    let order64: Vec<u64> = match grouping {
+        .Some(gr) => {
+            let ranks: Vec<u32> = group_ranks(gr.index.sorted_groups(t)?)
+            let rk: Vec<i64> = [ranks[k.to_u64()].to_i64() for k in o_key]
+            let by_key: Vec<u64> = sort_permutation(rk, .None)
+            let bk: Vec<i64> = [o_bucket[p] for p in by_key]
+            let by_bucket: Vec<u64> = sort_permutation(bk, .None)
+            [by_key[p] for p in by_bucket]
+        },
+        .None => [g for g in 0..groups],
+    }
+    let order: Vec<u32> = [g.to_u32() for g in order64]
+    let out = Table.new()
+    let buckets: Vec<i64> = [o_bucket[g] for g in order64]
+    out.push_column(match ts_type {
+        .Timestamp { unit } => Column.from_timestamps("bucket", move buckets, unit),
+        .Int64 | .Float64 | .Utf8 | .Bool => Column.from_i64("bucket", move buckets),
+    })?
+    if grouping is .Some(gr) {
+        let kg: Vec<u32> = [o_key[g] for g in order64]
+        for kc in move gr.index.key_columns(t, kg)? {
+            out.push_column(move kc)?
+        }
+    }
+    for c in move aggregate_par(t, opts.aggs, row_group, groups, order, opts.threads)? {
         out.push_column(move c)?
     }
     out

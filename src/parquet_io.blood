@@ -21,6 +21,8 @@ pub struct ParquetOptions {
     pub columns: Vec<str> = []
     /// Load at most this many rows (whole row groups are skipped once enough rows are read).
     pub max_rows: Option<u64> = .None
+    /// Worker threads for parallel row-group/column decoding (`1` = inline, no pool).
+    pub threads: u64 = 1
 }
 
 /// How one Parquet leaf column maps onto `bts`.
@@ -210,6 +212,126 @@ pub fn decode_parquet(file: [u8], path: str, opts: ParquetOptions) -> Table fail
     t
 }
 
+/// Decode an in-memory Parquet file in parallel across `opts.threads` threads (row groups and
+/// columns). `opts.threads <= 1` delegates directly to [[decode_parquet]] with zero pool overhead.
+pub fn decode_parquet_par(file: [u8], path: str, opts: ParquetOptions) -> Table needs { std.tasks.Tasks } fails { BtsError } {
+    if opts.threads <= 1 {
+        return decode_parquet(file, path, opts)?
+    }
+    let meta = bts.pq.read_metadata(file) catch {
+        e => fail pq_error(path, e),
+    }
+    let nleaves: u64 = meta.leaves.len()
+    let sel: Vec<u64> = Vec.new()
+    if opts.columns.is_empty() {
+        for i in 0..nleaves {
+            sel.push(i)
+        }
+    } else {
+        for want in opts.columns {
+            let at: u64 = for i in 0..nleaves {
+                if meta.leaves[i].name == want {
+                    break i
+                }
+            } else {
+                let names: Vec<str> = [l.name.clone() for l in meta.leaves]
+                fail BtsError.ColumnNotFound { name: want.clone(), available: std.text.join(names, ", ") }
+            }
+            if sel.contains(at) {
+                fail BtsError.Usage { msg: "column '$want' selected twice" }
+            }
+            sel.push(at)
+        }
+    }
+    let plans: Vec<Plan> = Vec.with_capacity(sel.len())
+    for ci in sel {
+        plans.push(plan_for(meta.leaves[ci])?)
+    }
+    let total: u64 = if meta.num_rows < 0 { 0 } else { meta.num_rows.to_u64() }
+    let limit: u64 = opts.max_rows ?? std.u64.MAX
+    let want_rows: u64 = if total < limit { total } else { limit }
+    let n_rgs: u64 = 0
+    let covered: u64 = 0
+    while n_rgs < meta.row_groups.len() && covered < want_rows {
+        let r: i64 = meta.row_groups[n_rgs].num_rows
+        if r < 0 {
+            fail pq_error(path, .InvalidThrift)
+        }
+        covered += r.to_u64()
+        n_rgs += 1
+    }
+    if opts.max_rows.is_none() && covered != total {
+        fail BtsError.Parquet { path: path.clone(), msg: "row groups hold $covered rows but the footer says $total" }
+    }
+    let ncols: u64 = sel.len()
+    let ntasks: u64 = ncols * n_rgs
+    if ntasks <= 1 {
+        return decode_parquet(file, path, opts)?
+    }
+    let results: Vec<Result<Column, BtsError>> = par_indexed(opts.threads, ntasks, |idx: u64| -> Result<Column, BtsError> {
+        let k: u64 = idx / n_rgs
+        let rg: u64 = idx % n_rgs
+        let ci: u64 = sel[k]
+        let plan: Plan = plans[k]
+        let rg_rows: u64 = meta.row_groups[rg].num_rows.to_u64()
+        let str_hint: u64 = if plan.target == .Str {
+            if meta.row_groups[rg].columns[ci].meta_data is .Some(m) && m.total_uncompressed_size > 0 {
+                let s: u64 = m.total_uncompressed_size.to_u64()
+                if s > (1u64 << 30) { 1u64 << 30 } else { s }
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+        let sink = bts.pq.ColumnSink.new(plan.target, rg_rows, str_hint)
+        let sc = bts.pq.Scratch.new()
+        try {
+            bts.pq.materialize_chunk(file, meta, rg, ci, plan.target, mut sink, mut sc) catch {
+                e => fail BtsError.Parquet {
+                    path: path.clone(),
+                    msg: "column '${meta.leaves[ci].name}', row group $rg: ${e.message()}",
+                },
+            }
+            .Ok(finish_sink(move sink, meta.leaves[ci].name, plan.ty))
+        } catch {
+            err => .Err(err),
+        }
+    })
+    let cols_parts: Vec<Vec<Column>> = Vec.with_capacity(ncols)
+    for _k in 0..ncols {
+        cols_parts.push(Vec.with_capacity(n_rgs))
+    }
+    let idx: u64 = 0
+    for r in move results {
+        let k: u64 = idx / n_rgs
+        idx += 1
+        match move r {
+            .Ok(col) => cols_parts[k].push(move col),
+            .Err(e) => fail e,
+        }
+    }
+    let t = Table.new()
+    let k: u64 = 0
+    for parts in move cols_parts {
+        let ci: u64 = sel[k]
+        let plan: Plan = plans[k]
+        k += 1
+        let col: Column = Column.concat(meta.leaves[ci].name, plan.ty, move parts)
+        if plan.check_u64 {
+            check_u64_fits(col, want_rows)?
+        }
+        if col.len() != covered {
+            fail BtsError.Parquet { path: path.clone(), msg: "column '${col.name}' decoded ${col.len()} rows, expected $covered" }
+        }
+        t.columns.push(move col)
+    }
+    if covered > want_rows {
+        return t.head(want_rows)
+    }
+    t
+}
+
 /// Fail when one of the first `rows` rows of an `Int64` column decoded from UINT64 holds a
 /// non-null value above `i64::MAX` (its INT64 bits read as negative).
 priv fn check_u64_fits(c: Column, rows: u64) fails { BtsError } {
@@ -283,6 +405,8 @@ pub struct ParquetWriteOptions {
     pub row_group_rows: u64 = 1_048_576
     /// The footer's `created_by`.
     pub created_by: str = "bts"
+    /// Worker threads for parallel row-group/column encoding (`1` = inline, no pool).
+    pub threads: u64 = 1
 }
 
 /// Encode `t` as a complete Parquet file.
@@ -320,6 +444,77 @@ pub fn write_parquet(t: Table, opts: ParquetWriteOptions) -> std.bytes.Bytes fai
         let len: u64 = if n - start < step { n - start } else { step }
         w.write_row_group(t.columns, start, len)?
         start += len
+    }
+    w.finish(opts.created_by)
+}
+
+/// Encode `t` as a Parquet file in parallel across `opts.threads` threads. Output bytes are
+/// identical to [[write_parquet]].
+pub fn write_parquet_par(t: Table, opts: ParquetWriteOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { BtsError } {
+    if opts.threads <= 1 {
+        return write_parquet(t, opts)?
+    }
+    let rg_rows: u64 = if opts.row_group_rows == 0 { 1_048_576 } else { opts.row_group_rows }
+    let n: u64 = t.num_rows()
+    let ncols: u64 = t.num_cols()
+    let n_rgs: u64 = if n == 0 { 0 } else { (n - 1) / rg_rows + 1 }
+    if n_rgs * ncols <= 1 {
+        return write_parquet(t, opts)?
+    }
+    let specs: Vec<bts.pq.LeafSpec> = Vec.with_capacity(ncols)
+    let kinds: Vec<bts.pq.LeafKind> = Vec.with_capacity(ncols)
+    for c in t.columns {
+        let kind: bts.pq.LeafKind = match c.col_type() {
+            .Int64 => .Int64,
+            .Float64 => .Double,
+            .Utf8 => .Utf8,
+            .Bool => .Bool,
+            .Timestamp { unit } => match unit {
+                .S => .Timestamp { unit: .Millis, scale: 1000 },
+                .Ms => .Timestamp { unit: .Millis, scale: 1 },
+                .Us => .Timestamp { unit: .Micros, scale: 1 },
+                .Ns => .Timestamp { unit: .Nanos, scale: 1 },
+            },
+        }
+        kinds.push(kind)
+        specs.push(bts.pq.LeafSpec { name: c.name.clone(), kind: kind })
+    }
+    let codec: bts.pq.CompressionCodec = match opts.compression {
+        .None => .Uncompressed,
+        .Snappy => .Snappy,
+    }
+    let ntasks: u64 = n_rgs * ncols
+    let encoded: Vec<Result<bts.pq.EncodedChunk, BtsError>> = par_indexed(opts.threads, ntasks, |idx: u64| -> Result<bts.pq.EncodedChunk, BtsError> {
+        let rg: u64 = idx / ncols
+        let ci: u64 = idx % ncols
+        let a: u64 = rg * rg_rows
+        let b: u64 = if a + rg_rows < n { a + rg_rows } else { n }
+        try {
+            .Ok(bts.pq.encode_chunk_standalone(t.columns[ci], kinds[ci], codec, a, b)?)
+        } catch {
+            err => .Err(err),
+        }
+    })
+    let w = bts.pq.FileWriter.new(move specs, codec)?
+    let rg_chunks: Vec<Vec<bts.pq.EncodedChunk>> = Vec.with_capacity(n_rgs)
+    for _rg in 0..n_rgs {
+        rg_chunks.push(Vec.with_capacity(ncols))
+    }
+    let idx: u64 = 0
+    for r in move encoded {
+        let rg: u64 = idx / ncols
+        idx += 1
+        match move r {
+            .Ok(ch) => rg_chunks[rg].push(move ch),
+            .Err(e) => fail e,
+        }
+    }
+    let rg: u64 = 0
+    for chunks in move rg_chunks {
+        let a: u64 = rg * rg_rows
+        let len: u64 = if a + rg_rows < n { rg_rows } else { n - a }
+        rg += 1
+        w.push_encoded_row_group(move chunks, len)?
     }
     w.finish(opts.created_by)
 }

@@ -54,12 +54,18 @@ priv fn LeafKind.physical(k: LeafKind) -> PhysicalType {
 
 /// Footer facts about one written column chunk.
 @derive(Copy, Eq, Show)
-priv struct ChunkMeta {
+pub struct ChunkMeta {
     priv num_values: u64,
     priv nulls: u64,
     priv uncompressed: u64,
     priv compressed: u64,
     priv data_page_offset: u64,
+}
+
+/// One encoded column chunk ready to be appended into a [[FileWriter]].
+pub struct EncodedChunk {
+    pub data: std.bytes.Bytes,
+    pub meta: ChunkMeta,
 }
 
 /// Footer facts about one written row group.
@@ -125,6 +131,82 @@ pub fn FileWriter.write_row_group(mut w: FileWriter, cols: [bts.Column], start: 
     }
     w.row_groups.push(RowGroupMeta { chunks: move chunks, num_rows: len, file_offset: rg_offset })
     w.num_rows += len
+}
+
+/// Append pre-encoded column chunks (one per schema column, in order) as one row group.
+pub fn FileWriter.push_encoded_row_group(mut w: FileWriter, move chunks: Vec<EncodedChunk>, len: u64) fails { bts.BtsError } {
+    if chunks.len() != w.specs.len() {
+        fail bts.BtsError.Invalid { msg: "Parquet writer got ${chunks.len()} chunks for ${w.specs.len()} schema columns" }
+    }
+    if len == 0 {
+        return
+    }
+    let rg_offset: u64 = w.out.len()
+    let metas: Vec<ChunkMeta> = Vec.with_capacity(chunks.len())
+    for ch in move chunks {
+        let EncodedChunk { data, meta } = move ch
+        let first: u64 = w.out.len()
+        w.out.push_bytes(data.view_of())
+        metas.push(ChunkMeta {
+            num_values: meta.num_values,
+            nulls: meta.nulls,
+            uncompressed: meta.uncompressed,
+            compressed: meta.compressed,
+            data_page_offset: first,
+        })
+    }
+    w.row_groups.push(RowGroupMeta { chunks: move metas, num_rows: len, file_offset: rg_offset })
+    w.num_rows += len
+}
+
+/// Encode rows `[a, b)` of `c` as a standalone column chunk (safe to call in parallel).
+pub fn encode_chunk_standalone(c: bts.Column, kind: LeafKind, codec: CompressionCodec, a: u64, b: u64) -> EncodedChunk fails { bts.BtsError } {
+    let out = std.bytes.Bytes.with_capacity(1u64 << 14)
+    let page = std.bytes.Bytes.new()
+    let comp = std.bytes.Bytes.new()
+    let hdr = ThriftWriter.new()
+    let table: Vec<u16> = Vec.new()
+    let uncompressed: u64 = 0
+    let compressed: u64 = 0
+    let nulls: u64 = 0
+    let snappy: bool = codec == .Snappy
+    let row: u64 = a
+    while row < b {
+        let pe: u64 = page_end(c, row, b)
+        nulls += encode_page(c, kind, row, pe, mut page)?
+        let raw_len: u64 = page.len()
+        if snappy {
+            comp.clear()
+            snappy_compress(page.view_of(), mut comp, mut table)
+        }
+        let body_len: u64 = if snappy { comp.len() } else { raw_len }
+        if raw_len > 2_147_483_647 || body_len > 2_147_483_647 {
+            fail bts.BtsError.Unsupported { msg: "column '${c.name}': a Parquet page would exceed 2 GiB" }
+        }
+        hdr.reset()
+        hdr.i32_field(1, 0)
+        hdr.i32_field(2, raw_len.to_i32())
+        hdr.i32_field(3, body_len.to_i32())
+        hdr.struct_begin(5)
+        hdr.i32_field(1, (pe - row).to_i32())
+        hdr.i32_field(2, encoding_code(.Plain))
+        hdr.i32_field(3, encoding_code(.Rle))
+        hdr.i32_field(4, encoding_code(.Rle))
+        hdr.struct_end()
+        hdr.stop()
+        let hl: u64 = hdr.buf.len()
+        out.push_bytes(hdr.buf.view_of())
+        if snappy {
+            out.push_bytes(comp.view_of())
+        } else {
+            out.push_bytes(page.view_of())
+        }
+        uncompressed += hl + raw_len
+        compressed += hl + body_len
+        row = pe
+    }
+    let meta = ChunkMeta { num_values: b - a, nulls: nulls, uncompressed: uncompressed, compressed: compressed, data_page_offset: 0 }
+    EncodedChunk { data: move out, meta: meta }
 }
 
 /// Write the footer and return the complete file.

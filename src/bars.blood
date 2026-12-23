@@ -22,6 +22,8 @@ pub struct BarsOptions {
     pub by: str = ""
     /// Sort unsorted input (stably, by time) instead of failing.
     pub sort: bool = false
+    /// Worker threads (`1` = inline, no pool).
+    pub threads: u64 = 1
 }
 
 priv fn suffix_ns(suffix: str) -> Option<i64> {
@@ -273,6 +275,251 @@ priv fn bar_pass(ts: [i64], tvalid: Option<NullBitmap>, w: i64, px: [f64], kind:
         }
     }
     st
+}
+
+/// Process rows `[row_a, row_b)` for groups in `[g_lo, g_hi)` (when keyed) or group 0 (when unkeyed).
+priv fn bar_pass_slice(
+    ts: [i64], tvalid: Option<NullBitmap>, w: i64,
+    px: [f64], kind: VolKind, vf: [f64], vi: [i64], vvalid: Option<NullBitmap>,
+    gids: [u32], row_a: u64, row_b: u64, g_lo: u64, g_hi: u64,
+) -> BarState {
+    let local_groups: u64 = g_hi - g_lo
+    let st = new_state(local_groups)
+    let keyed: bool = gids.len() > 0
+    let has_tnull: bool = tvalid.is_some()
+    let lo32: u32 = g_lo.to_u32()
+    let hi32: u32 = g_hi.to_u32()
+    for i in row_a..row_b {
+        let g: u64 = if keyed {
+            let gid: u32 = gids[i]
+            if gid < lo32 || gid >= hi32 {
+                continue
+            }
+            gid.to_u64() - g_lo
+        } else {
+            0
+        }
+        if has_tnull && tvalid is .Some(tb) && tb.is_null(i) {
+            continue
+        }
+        let b: i64 = bucket_start(ts[i], w)
+        if !st.active[g] || st.cur[g] != b {
+            if st.active[g] {
+                flush_bar(mut st, g)
+            }
+            start_bar(mut st, g, b)
+        }
+        st.cnt[g] += 1
+        let p: f64 = px[i]
+        if !p.is_nan() {
+            if st.has_px[g] {
+                if p > st.high[g] { st.high[g] = p }
+                if p < st.low[g] { st.low[g] = p }
+            } else {
+                st.open[g] = p
+                st.high[g] = p
+                st.low[g] = p
+                st.has_px[g] = true
+            }
+            st.close[g] = p
+        }
+        match kind {
+            .NoVolume => {},
+            .Float => {
+                let v: f64 = vf[i]
+                if !v.is_nan() {
+                    st.vf[g] += v
+                    st.has_v[g] = true
+                }
+            },
+            .Int => {
+                let ok: bool = match vvalid {
+                    .Some(vb) => vb.is_valid(i),
+                    .None => true,
+                }
+                if ok {
+                    let a: i64 = st.vi[g]
+                    let x: i64 = vi[i]
+                    let s: i64 = a.wrapping_add(x)
+                    if ((a ^ s) & (x ^ s)) < 0 {
+                        st.overflow = true
+                    }
+                    st.vi[g] = s
+                    st.has_v[g] = true
+                }
+            },
+        }
+    }
+    for g in 0..local_groups {
+        if st.active[g] {
+            flush_bar(mut st, g)
+        }
+    }
+    if keyed && g_lo > 0 {
+        let off: u32 = g_lo.to_u32()
+        for elem in mut st.o_gid {
+            elem = elem + off
+        }
+    }
+    st
+}
+
+priv fn merge_bar_states(move parts: Vec<BarState>) -> BarState {
+    let out = new_state(0)
+    for p in move parts {
+        if p.overflow {
+            out.overflow = true
+        }
+        let BarState { o_bucket, o_gid, o_open, o_high, o_low, o_close, o_px_ok, o_vf, o_vi, o_v_ok, o_cnt, .. } = move p
+        out.o_bucket.append_move(move o_bucket)
+        out.o_gid.append_move(move o_gid)
+        out.o_open.append_move(move o_open)
+        out.o_high.append_move(move o_high)
+        out.o_low.append_move(move o_low)
+        out.o_close.append_move(move o_close)
+        out.o_px_ok.append_move(move o_px_ok)
+        out.o_vf.append_move(move o_vf)
+        out.o_vi.append_move(move o_vi)
+        out.o_v_ok.append_move(move o_v_ok)
+        out.o_cnt.append_move(move o_cnt)
+    }
+    out
+}
+
+/// Parallel variant of [[bars]] using `opts.threads` threads.
+pub fn bars_par(move t: Table, opts: BarsOptions) -> Table needs { std.tasks.Tasks } fails { BtsError } {
+    if opts.threads <= 1 {
+        return bars(move t, opts)?
+    }
+    let ts_type: ColType = t.col(opts.ts)?.col_type()
+    let _ = time_values(t.col(opts.ts)?)?
+    let w: i64 = parse_every(opts.every, ts_type)?
+    let keys: Vec<str> = key_names(opts.by)?
+    let (sorted, grouping) = order_by_time(move t, opts.ts, keys, opts.sort)?
+    t = move sorted
+    let px: Vec<f64> = numeric_as_f64(t.col(opts.price)?)?
+    let kind: VolKind = .NoVolume
+    let vf: Vec<f64> = []
+    let vi: Vec<i64> = []
+    let vvalid: Option<NullBitmap> = .None
+    if !opts.volume.is_empty() {
+        let vc = t.col(opts.volume)?
+        match vc.data {
+            .Int64 { v } => {
+                kind = .Int
+                vi = v.clone()
+                vvalid = vc.validity.clone()
+            },
+            .Float64 { .. } => {
+                kind = .Float
+                vf = numeric_as_f64(vc)?
+            },
+            .Timestamp { .. } | .Utf8 { .. } | .Bool { .. } => fail BtsError.Unsupported { msg: "volume column '${vc.name}' is ${vc.col_type().label()}; it must be numeric (f64 or i64)" },
+        }
+    }
+    let tc = t.col(opts.ts)?
+    let tv: [i64] = time_values(tc)?.view_of()
+    let n: u64 = tv.len()
+    let no_groups: Vec<u32> = []
+    let st: BarState = match grouping {
+        .Some(gr) => {
+            let groups: u64 = gr.index.len()
+            if groups <= 1 || n < 65536 {
+                bar_pass(tv, tc.validity, w, px, kind, vf, vi, vvalid, gr.gids, groups)
+            } else {
+                let parts: u64 = if opts.threads < groups { opts.threads } else { groups }
+                let gb: Vec<u64> = split_even(groups, parts)
+                let sub: Vec<BarState> = par_indexed(opts.threads, parts, |p: u64| -> BarState {
+                    bar_pass_slice(tv, tc.validity, w, px, kind, vf, vi, vvalid, gr.gids, 0, n, gb[p], gb[p + 1])
+                })
+                merge_bar_states(move sub)
+            }
+        },
+        .None => {
+            if n < 65536 {
+                bar_pass(tv, tc.validity, w, px, kind, vf, vi, vvalid, no_groups, 1)
+            } else {
+                // Align split points to bucket boundaries so every bucket stays in one chunk.
+                let raw: Vec<u64> = split_even(n, opts.threads)
+                let cuts: Vec<u64> = [0u64]
+                let has_tnull: bool = tc.validity.is_some()
+                for p in 1..opts.threads {
+                    let c: u64 = raw[p]
+                    let prev: u64 = cuts[cuts.len() - 1]
+                    if c <= prev { continue }
+                    if c < n {
+                        // Find last valid row before c to know its bucket.
+                        let k: u64 = c
+                        while k > prev && has_tnull && tc.validity is .Some(tb) && tb.is_null(k - 1) {
+                            k -= 1
+                        }
+                        if k > prev {
+                            let bprev: i64 = bucket_start(tv[k - 1], w)
+                            while c < n {
+                                if has_tnull && tc.validity is .Some(tb) && tb.is_null(c) {
+                                    c += 1
+                                    continue
+                                }
+                                if bucket_start(tv[c], w) == bprev {
+                                    c += 1
+                                } else {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if c > prev && c < n {
+                        cuts.push(c)
+                    }
+                }
+                cuts.push(n)
+                let nchunks: u64 = cuts.len() - 1
+                let sub: Vec<BarState> = par_indexed(opts.threads, nchunks, |p: u64| -> BarState {
+                    bar_pass_slice(tv, tc.validity, w, px, kind, vf, vi, vvalid, no_groups, cuts[p], cuts[p + 1], 0, 1)
+                })
+                merge_bar_states(move sub)
+            }
+        },
+    }
+    if st.overflow {
+        fail BtsError.Invalid { msg: "integer overflow summing volume column '${opts.volume}'" }
+    }
+    let bucket_col: Column = match ts_type {
+        .Timestamp { unit } => Column.from_timestamps("bucket", st.o_bucket.clone(), unit),
+        .Int64 | .Float64 | .Utf8 | .Bool => Column.from_i64("bucket", st.o_bucket.clone()),
+    }
+    let cols: Vec<Column> = [bucket_col]
+    if grouping is .Some(gr) {
+        for kc in move gr.index.key_columns(t, st.o_gid)? {
+            cols.push(move kc)
+        }
+    }
+    let px_ok: Option<NullBitmap> = NullBitmap.from_flags(st.o_px_ok)
+    cols.push(Column.from_f64("open", st.o_open.clone()).with_validity(px_ok.clone())?)
+    cols.push(Column.from_f64("high", st.o_high.clone()).with_validity(px_ok.clone())?)
+    cols.push(Column.from_f64("low", st.o_low.clone()).with_validity(px_ok.clone())?)
+    cols.push(Column.from_f64("close", st.o_close.clone()).with_validity(px_ok.clone())?)
+    match kind {
+        .NoVolume => {},
+        .Float => cols.push(Column.from_f64("volume", st.o_vf.clone()).with_validity(NullBitmap.from_flags(st.o_v_ok))?),
+        .Int => cols.push(Column.from_i64("volume", st.o_vi.clone()).with_validity(NullBitmap.from_flags(st.o_v_ok))?),
+    }
+    cols.push(Column.from_i64("count", st.o_cnt.clone()))
+    let out = Table.from_columns(move cols)?
+    match grouping {
+        .Some(gr) => {
+            let ranks: Vec<u32> = group_ranks(gr.index.sorted_groups(t)?)
+            let perm: Vec<u64> = [i for i in 0..st.o_bucket.len()]
+            let bk = st.o_bucket
+            let gd = st.o_gid
+            perm.sort_by { a, b =>
+                let c: Ordering = bk[a].cmp(bk[b])
+                if c == .Equal { ranks[gd[a].to_u64()].cmp(ranks[gd[b].to_u64()]) } else { c }
+            }
+            if is_identity(perm) { out } else { out.take(perm) }
+        },
+        .None => out,
+    }
 }
 
 /// OHLCV bars of `t` (see [[BarsOptions]]). Output columns: `bucket` (typed like the time

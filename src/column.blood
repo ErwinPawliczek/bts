@@ -192,6 +192,18 @@ pub fn ValidityBuilder.push_null_run(mut b: ValidityBuilder, n: u64) {
     b.nulls += n
 }
 
+/// Append `rows` validity bits from `bm` (`.None` means all valid).
+pub fn ValidityBuilder.push_bitmap(mut b: ValidityBuilder, bm: Option<NullBitmap>, rows: u64) {
+    match bm {
+        .None => b.push_valid_run(rows),
+        .Some(m) => {
+            for i in 0..m.len {
+                b.push(m.is_valid(i))
+            }
+        },
+    }
+}
+
 /// Finish: `.None` when no nulls were appended, else the exact-length bitmap.
 pub fn ValidityBuilder.finish(move b: ValidityBuilder) -> Option<NullBitmap> {
     if b.nulls == 0 {
@@ -248,6 +260,17 @@ pub fn StringCol.push(mut s: StringCol, v: [u8]) {
 @inline
 pub fn StringCol.push_empty(mut s: StringCol) {
     s.offsets.push(s.bytes.len())
+}
+
+/// Append every value of `src` to `dst`.
+pub fn StringCol.append(mut dst: StringCol, src: StringCol) {
+    let base: u64 = dst.bytes.len()
+    dst.bytes.push_bytes(src.bytes.view_of())
+    let n: u64 = src.len()
+    dst.offsets.reserve(n)
+    for i in 1..(n + 1) {
+        dst.offsets.push(base + src.offsets[i])
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -403,4 +426,79 @@ pub fn Column.slice(c: Column, start: u64, len: u64) -> Column {
         .None => .None,
     }
     Column { name: c.name.clone(), data: move data, validity: move validity }
+}
+
+/// Concatenate `parts` (all of type `ty`) into one column named `name`.
+pub fn Column.concat(name: str, ty: ColType, move parts: Vec<Column>) -> Column {
+    let total_rows: u64 = 0
+    let total_str_bytes: u64 = 0
+    for p in parts {
+        total_rows += p.len()
+        if p.data is .Utf8 { s } {
+            total_str_bytes += s.bytes.len()
+        }
+    }
+    let vb = ValidityBuilder.new(total_rows)
+    match ty {
+        .Int64 => {
+            let out: Vec<i64> = Vec.with_capacity(total_rows)
+            for p in move parts {
+                let n: u64 = p.len()
+                let Column { data, validity, .. } = move p
+                vb.push_bitmap(validity, n)
+                if data is .Int64 { v } {
+                    out.append_move(move v)
+                }
+            }
+            Column { name: name.clone(), data: .Int64 { v: move out }, validity: vb.finish() }
+        },
+        .Float64 => {
+            let out: Vec<f64> = Vec.with_capacity(total_rows)
+            for p in move parts {
+                let n: u64 = p.len()
+                let Column { data, validity, .. } = move p
+                vb.push_bitmap(validity, n)
+                if data is .Float64 { v } {
+                    out.append_move(move v)
+                }
+            }
+            Column { name: name.clone(), data: .Float64 { v: move out }, validity: vb.finish() }
+        },
+        .Timestamp { unit } => {
+            let out: Vec<i64> = Vec.with_capacity(total_rows)
+            for p in move parts {
+                let n: u64 = p.len()
+                let Column { data, validity, .. } = move p
+                vb.push_bitmap(validity, n)
+                if data is .Timestamp { v, .. } {
+                    out.append_move(move v)
+                }
+            }
+            Column { name: name.clone(), data: .Timestamp { v: move out, unit: unit }, validity: vb.finish() }
+        },
+        .Utf8 => {
+            let out = StringCol.with_capacity(total_rows, total_str_bytes)
+            for p in move parts {
+                let n: u64 = p.len()
+                let Column { data, validity, .. } = move p
+                vb.push_bitmap(validity, n)
+                if data is .Utf8 { s } {
+                    out.append(s)
+                }
+            }
+            Column { name: name.clone(), data: .Utf8 { s: move out }, validity: vb.finish() }
+        },
+        .Bool => {
+            let out: Vec<bool> = Vec.with_capacity(total_rows)
+            for p in move parts {
+                let n: u64 = p.len()
+                let Column { data, validity, .. } = move p
+                vb.push_bitmap(validity, n)
+                if data is .Bool { v } {
+                    out.append_move(move v)
+                }
+            }
+            Column { name: name.clone(), data: .Bool { v: move out }, validity: vb.finish() }
+        },
+    }
 }

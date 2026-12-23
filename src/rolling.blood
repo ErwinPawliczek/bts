@@ -91,6 +91,8 @@ pub struct RollingOptions {
     /// an integer in the `ts` column's ticks. Windows are `[t - period, t]` of `ts`, which is
     /// then required. Empty for row windows.
     pub period: str = ""
+    /// Worker threads (`1` = inline, no pool).
+    pub threads: u64 = 1
 }
 
 /// Rolling results: one value per row and per-row validity (empty when every row is valid).
@@ -544,6 +546,265 @@ pub fn rolling(move t: Table, opts: RollingOptions) -> Table fails { BtsError } 
                 rolling_segments(xs, segs, opts.window, opts.min_periods, op)
             }
             // Scatter back to input row order (rows left out stay null).
+            let vals: Vec<f64> = Vec.filled(n, 0.0)
+            for k in 0..m {
+                vals[order[k]] = r.values[k]
+            }
+            let valid: Vec<bool> = []
+            if !r.valid.is_empty() || m < n {
+                valid = Vec.filled(n, false)
+                for k in 0..m {
+                    valid[order[k]] = r.valid.is_empty() || r.valid[k]
+                }
+            }
+            results.push(RollResult { values: move vals, valid: move valid })
+        }
+    }
+    let keep: Vec<str> = if opts.keep.is_empty() {
+        let k: Vec<str> = Vec.new()
+        let cands: Vec<str> = [opts.ts.clone()]
+        for kn in keys {
+            cands.push(kn.clone())
+        }
+        cands.push(opts.col.clone())
+        for nm in cands {
+            if !nm.is_empty() && !k.contains(nm) {
+                k.push(nm.clone())
+            }
+        }
+        k
+    } else {
+        opts.keep.clone()
+    }
+    let out = Table.select(move t, keep)?
+    let j: u64 = 0
+    for r in move results {
+        let op: RollOp = opts.ops[j]
+        let name: str = "${opts.col}_rolling_${op.label()}"
+        let RollResult { values, valid } = move r
+        let validity: Option<NullBitmap> = if valid.is_empty() { .None } else { NullBitmap.from_flags(valid) }
+        let c: Column = if op == .Count {
+            Column.from_i64(name, [v.to_i64() for v in values])
+        } else {
+            Column.from_f64(name, move values)
+        }
+        out.push_column(c.with_validity(move validity)?)?
+        j += 1
+    }
+    out
+}
+
+priv fn concat_roll_results(move parts: Vec<RollResult>, total: u64) -> RollResult {
+    let vals: Vec<f64> = Vec.with_capacity(total)
+    let any_invalid: bool = for p in parts {
+        if !p.valid.is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    let valid: Vec<bool> = if any_invalid { Vec.with_capacity(total) } else { [] }
+    for p in move parts {
+        let n: u64 = p.values.len()
+        let RollResult { values, valid: pv } = move p
+        vals.append_move(move values)
+        if any_invalid {
+            if pv.is_empty() {
+                for _i in 0..n {
+                    valid.push(true)
+                }
+            } else {
+                valid.append_move(move pv)
+            }
+        }
+    }
+    RollResult { values: move vals, valid: move valid }
+}
+
+/// Parallel row-window rolling over `segs`.
+priv fn rolling_segments_par(x: [f64], segs: [u64], w: u64, mp: u64, op: RollOp, threads: u64) -> RollResult needs { std.tasks.Tasks } {
+    let n: u64 = x.len()
+    if threads <= 1 || n < 65536 {
+        return rolling_segments(x, segs, w, mp, op)
+    }
+    let n_segs: u64 = segs.len() - 1
+    if n_segs > 1 {
+        let parts: u64 = if threads < n_segs { threads } else { n_segs }
+        let sb: Vec<u64> = split_even(n_segs, parts)
+        let sub: Vec<RollResult> = par_indexed(threads, parts, |p: u64| -> RollResult {
+            let s0: u64 = sb[p]
+            let s1: u64 = sb[p + 1]
+            let base: u64 = segs[s0]
+            let end: u64 = segs[s1]
+            let local_segs: Vec<u64> = Vec.with_capacity(s1 - s0 + 1)
+            for k in s0..(s1 + 1) {
+                local_segs.push(segs[k] - base)
+            }
+            rolling_segments(x[base..end], local_segs, w, mp, op)
+        })
+        return concat_roll_results(move sub, n)
+    }
+    // Single giant segment: align chunk boundaries to multiples of `w` so VHGW blocks match 1T.
+    if w == 0 || w >= n / 4 {
+        return rolling_segments(x, segs, w, mp, op)
+    }
+    let raw: Vec<u64> = split_even(n, threads)
+    let cuts: Vec<u64> = [0u64]
+    for p in 1..threads {
+        let c: u64 = (raw[p] / w) * w
+        if c > cuts[cuts.len() - 1] && c < n {
+            cuts.push(c)
+        }
+    }
+    cuts.push(n)
+    let nchunks: u64 = cuts.len() - 1
+    let sub: Vec<RollResult> = par_indexed(threads, nchunks, |p: u64| -> RollResult {
+        let a: u64 = cuts[p]
+        let b: u64 = cuts[p + 1]
+        let ov: u64 = if a >= w { a - w } else { 0 }
+        let local_segs: Vec<u64> = [0, b - ov]
+        let r = rolling_segments(x[ov..b], local_segs, w, mp, op)
+        let skip: u64 = a - ov
+        if skip == 0 {
+            r
+        } else {
+            let vals: Vec<f64> = r.values.view_of()[skip..(b - ov)].to_vec()
+            let valid: Vec<bool> = if r.valid.is_empty() { [] } else { r.valid.view_of()[skip..(b - ov)].to_vec() }
+            RollResult { values: move vals, valid: move valid }
+        }
+    })
+    concat_roll_results(move sub, n)
+}
+
+/// Parallel time-window rolling over `segs`.
+priv fn rolling_time_segments_par(ts: [i64], x: [f64], segs: [u64], w: i64, mp: u64, op: RollOp, threads: u64) -> RollResult needs { std.tasks.Tasks } {
+    let n: u64 = x.len()
+    if threads <= 1 || n < 65536 {
+        return rolling_time_segments(ts, x, segs, w, mp, op)
+    }
+    let n_segs: u64 = segs.len() - 1
+    if n_segs > 1 {
+        let parts: u64 = if threads < n_segs { threads } else { n_segs }
+        let sb: Vec<u64> = split_even(n_segs, parts)
+        let sub: Vec<RollResult> = par_indexed(threads, parts, |p: u64| -> RollResult {
+            let s0: u64 = sb[p]
+            let s1: u64 = sb[p + 1]
+            let base: u64 = segs[s0]
+            let end: u64 = segs[s1]
+            let local_segs: Vec<u64> = Vec.with_capacity(s1 - s0 + 1)
+            for k in s0..(s1 + 1) {
+                local_segs.push(segs[k] - base)
+            }
+            rolling_time_segments(ts[base..end], x[base..end], local_segs, w, mp, op)
+        })
+        return concat_roll_results(move sub, n)
+    }
+    // Single segment: binary-search overlap window for each chunk.
+    let cuts: Vec<u64> = split_even(n, threads)
+    let sub: Vec<RollResult> = par_indexed(threads, threads, |p: u64| -> RollResult {
+        let a: u64 = cuts[p]
+        let b: u64 = cuts[p + 1]
+        if a == b {
+            return RollResult { values: [], valid: [] }
+        }
+        // Smallest index ov <= a such that ts[ov] > ts[a] - w (using saturating subtraction).
+        let ta: i64 = ts[a]
+        let lo: u64 = 0
+        let hi: u64 = a
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2
+            let diff: u64 = ta.wrapping_sub(ts[mid]).to_u64()
+            if diff > w.to_u64() {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let ov: u64 = lo
+        let local_segs: Vec<u64> = [0, b - ov]
+        let r = rolling_time_segments(ts[ov..b], x[ov..b], local_segs, w, mp, op)
+        let skip: u64 = a - ov
+        if skip == 0 {
+            r
+        } else {
+            let vals: Vec<f64> = r.values.view_of()[skip..(b - ov)].to_vec()
+            let valid: Vec<bool> = if r.valid.is_empty() { [] } else { r.valid.view_of()[skip..(b - ov)].to_vec() }
+            RollResult { values: move vals, valid: move valid }
+        }
+    })
+    concat_roll_results(move sub, n)
+}
+
+/// Parallel variant of [[rolling]] using `opts.threads` threads.
+pub fn rolling_par(move t: Table, opts: RollingOptions) -> Table needs { std.tasks.Tasks } fails { BtsError } {
+    if opts.threads <= 1 {
+        return rolling(move t, opts)?
+    }
+    let timed: bool = !opts.period.is_empty()
+    if timed {
+        if opts.ts.is_empty() {
+            fail BtsError.Usage { msg: "a time window ('${opts.period}') needs a time column (--ts)" }
+        }
+        if opts.min_periods == 0 {
+            fail BtsError.Invalid { msg: "min_periods must be at least 1" }
+        }
+    } else {
+        if opts.window == 0 {
+            fail BtsError.Invalid { msg: "rolling window must be at least 1 row" }
+        }
+        if opts.min_periods == 0 || opts.min_periods > opts.window {
+            fail BtsError.Invalid { msg: "min_periods must be between 1 and the window (${opts.window}), got ${opts.min_periods}" }
+        }
+    }
+    if opts.ops.is_empty() {
+        fail BtsError.Invalid { msg: "rolling needs at least one op" }
+    }
+    let keys: Vec<str> = key_names(opts.by)?
+    let grouping: Option<MultiGrouping> = .None
+    if opts.ts.is_empty() {
+        if !keys.is_empty() {
+            grouping = .Some(MultiKeyIndex.build(t, keys, true)?)
+        }
+    } else {
+        let (sorted, gr) = order_by_time(move t, opts.ts, keys, opts.sort)?
+        t = move sorted
+        grouping = move gr
+    }
+    let w_ticks: i64 = if timed { parse_duration(opts.period, t.col(opts.ts)?.col_type(), "--window", false)? } else { 0 }
+    let x: Vec<f64> = numeric_as_f64(t.col(opts.col)?)?
+    let n: u64 = x.len()
+    let skip: Option<NullBitmap> = if timed { t.col(opts.ts)?.validity.clone() } else { .None }
+    let results: Vec<RollResult> = Vec.new()
+    if grouping.is_none() && skip.is_none() {
+        let segs: Vec<u64> = [0, n]
+        for op in opts.ops {
+            if timed {
+                let tv: [i64] = time_values(t.col(opts.ts)?)?.view_of()
+                results.push(rolling_time_segments_par(tv, x, segs, w_ticks, opts.min_periods, op, opts.threads))
+            } else {
+                results.push(rolling_segments_par(x, segs, opts.window, opts.min_periods, op, opts.threads))
+            }
+        }
+    } else {
+        let no_groups: Vec<u32> = []
+        let (order, segs) = match grouping {
+            .Some(gr) => segment_rows(n, gr.gids, gr.index.len(), skip),
+            .None => segment_rows(n, no_groups, 0, skip),
+        }
+        let xs: Vec<f64> = [x[r] for r in order]
+        let tsg: Vec<i64> = if timed {
+            let tv: [i64] = time_values(t.col(opts.ts)?)?.view_of()
+            [tv[r] for r in order]
+        } else {
+            []
+        }
+        let m: u64 = order.len()
+        for op in opts.ops {
+            let r: RollResult = if timed {
+                rolling_time_segments_par(tsg, xs, segs, w_ticks, opts.min_periods, op, opts.threads)
+            } else {
+                rolling_segments_par(xs, segs, opts.window, opts.min_periods, op, opts.threads)
+            }
             let vals: Vec<f64> = Vec.filled(n, 0.0)
             for k in 0..m {
                 vals[order[k]] = r.values[k]

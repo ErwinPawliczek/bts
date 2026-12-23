@@ -262,7 +262,7 @@ priv fn command_help(cmd: str) -> str {
 
 /// Options taking a value, per command.
 priv fn value_options(cmd: str) -> Vec<str> {
-    let csv: Vec<str> = ["--delimiter", "--delim"]
+    let csv: Vec<str> = ["--delimiter", "--delim", "--threads"]
     let out: Vec<str> = if cmd == "info" {
         ["--ts", "--ts-unit"]
     } else if cmd == "head" {
@@ -441,9 +441,23 @@ priv struct InputOptions {
     priv no_header: bool,
     priv ts_unit: TimeUnit,
     priv explicit_csv: bool,
+    priv threads: u64,
 }
 
-priv fn input_options(a: Args) -> InputOptions fails { BtsError } {
+priv fn threads_opt(a: Args) -> u64 needs { std.tasks.Tasks } fails { BtsError } {
+    match opt(a, "--threads") {
+        .Some(_) => {
+            let n: u64 = u64_opt(a, "--threads", 0)?
+            if n == 0 {
+                fail BtsError.Usage { msg: "--threads must be at least 1" }
+            }
+            n
+        },
+        .None => default_threads(),
+    }
+}
+
+priv fn input_options(a: Args) -> InputOptions needs { std.tasks.Tasks } fails { BtsError } {
     if opt(a, "--delimiter").is_some() && opt(a, "--delim").is_some() {
         fail BtsError.Usage { msg: "give either --delimiter or --delim (an alias), not both" }
     }
@@ -466,6 +480,7 @@ priv fn input_options(a: Args) -> InputOptions fails { BtsError } {
         no_header: has_flag(a, "--no-header"),
         ts_unit: unit,
         explicit_csv: delim.is_some() || has_flag(a, "--no-header") || opt(a, "--ts-unit").is_some(),
+        threads: threads_opt(a)?,
     }
 }
 
@@ -490,6 +505,7 @@ priv struct OutputOptions {
     priv format: OutputFormat,
     priv path: Option<str>,
     priv compression: ParquetCompression,
+    priv threads: u64,
 }
 
 /// What a result is written as.
@@ -505,7 +521,7 @@ priv fn is_parquet_path(path: str) -> bool {
     path.ends_with(".parquet") || path.ends_with(".PARQUET") || path.ends_with(".pq")
 }
 
-priv fn output_options(a: Args) -> OutputOptions fails { BtsError } {
+priv fn output_options(a: Args) -> OutputOptions needs { std.tasks.Tasks } fails { BtsError } {
     let fmt: Option<str> = opt(a, "--format")
     if fmt is .Some(f) && f != "table" && f != "csv" && f != "parquet" {
         fail BtsError.Usage { msg: "--format expects 'table', 'csv' or 'parquet', got '$f'" }
@@ -533,7 +549,7 @@ priv fn output_options(a: Args) -> OutputOptions fails { BtsError } {
         },
         .None => .Snappy,
     }
-    OutputOptions { format: format, path: path, compression: compression }
+    OutputOptions { format: format, path: path, compression: compression, threads: threads_opt(a)? }
 }
 
 /// Name of standard input in messages (the operand `-`).
@@ -573,18 +589,18 @@ priv fn input_label(path: str) -> str {
 
 /// Load `path` (CSV or Parquet) keeping only `cols` (all when empty). CSV columns named in
 /// `ts_cols` are parsed as timestamps.
-priv fn load_file(path: str, io: InputOptions, cols: [str], ts_cols: [str], max_rows: Option<u64>) -> Table needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+priv fn load_file(path: str, io: InputOptions, cols: [str], ts_cols: [str], max_rows: Option<u64>) -> Table needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BtsError } {
     let buf = read_input(path)?
     load_bytes(buf.view_of(), path, io, cols, ts_cols, max_rows)?
 }
 
 /// Decode the in-memory input `data` read from `path` (Parquet by its magic, else CSV).
-priv fn load_bytes(data: [u8], path: str, io: InputOptions, cols: [str], ts_cols: [str], max_rows: Option<u64>) -> Table fails { BtsError } {
+priv fn load_bytes(data: [u8], path: str, io: InputOptions, cols: [str], ts_cols: [str], max_rows: Option<u64>) -> Table needs { std.tasks.Tasks } fails { BtsError } {
     if bts.pq.looks_like_parquet(data) {
         if io.explicit_csv {
             fail BtsError.Usage { msg: "CSV options (--delimiter, --no-header, --ts-unit) do not apply to Parquet file '${input_label(path)}'" }
         }
-        decode_parquet(data, input_label(path), ParquetOptions { columns: cols.to_vec(), max_rows: max_rows })?
+        decode_parquet_par(data, input_label(path), ParquetOptions { columns: cols.to_vec(), max_rows: max_rows, threads: io.threads })?
     } else {
         let default_delim: u8 = if path.ends_with(".tsv") || path.ends_with(".TSV") { 9u8 } else { 44u8 }
         let opts = CsvOptions {
@@ -637,9 +653,9 @@ priv fn emit(out: [u8]) needs { std.sys.Stdio } fails { BtsError } {
 }
 
 /// Print or write a result table.
-priv fn emit_table(t: Table, oo: OutputOptions, limit: u64) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+priv fn emit_table(t: Table, oo: OutputOptions, limit: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BtsError } {
     let out: std.bytes.Bytes = match oo.format {
-        .Parquet => write_parquet(t, ParquetWriteOptions { compression: oo.compression, created_by: "bts version $VERSION" })?,
+        .Parquet => write_parquet_par(t, ParquetWriteOptions { compression: oo.compression, created_by: "bts version $VERSION", threads: oo.threads })?,
         .Csv => {
             let tsv: bool = oo.path is .Some(p) && (p.ends_with(".tsv") || p.ends_with(".TSV"))
             let wo = CsvWriteOptions.default()
@@ -700,7 +716,7 @@ priv fn push_kv(mut out: std.bytes.Bytes, k: str, v: str) {
     out.push_byte(10u8)
 }
 
-priv fn cmd_info(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+priv fn cmd_info(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BtsError } {
     let file: str = a.operands[0].clone()
     let io = input_options(a)?
     let ts_cols = list_opt(a, "--ts")?
@@ -800,7 +816,7 @@ priv fn cmd_info(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
     emit(out.view_of())?
 }
 
-priv fn cmd_head(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+priv fn cmd_head(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BtsError } {
     let n: u64 = u64_opt(a, "-n", 10)?
     let io = input_options(a)?
     let oo = output_options(a)?
@@ -810,7 +826,7 @@ priv fn cmd_head(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
     emit_table(t, oo, n)?
 }
 
-priv fn cmd_asof(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+priv fn cmd_asof(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BtsError } {
     if a.operands[0] == "-" && a.operands[1] == "-" {
         fail BtsError.Usage { msg: "only one of LEFT and RIGHT can be '-' (standard input)" }
     }
@@ -858,12 +874,13 @@ priv fn cmd_asof(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
         sort: has_flag(a, "--sort"),
         direction: direction,
         tolerance: opt(a, "--tolerance") ?? "",
+        threads: io.threads,
     }
-    let t = asof_join(move left, move right, opts)?
+    let t = asof_join_par(move left, move right, opts)?
     emit_table(t, oo, t.num_rows())?
 }
 
-priv fn cmd_bars(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+priv fn cmd_bars(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BtsError } {
     let io = input_options(a)?
     let oo = output_options(a)?
     let opts = BarsOptions {
@@ -873,6 +890,7 @@ priv fn cmd_bars(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
         volume: opt(a, "--volume") ?? "",
         by: opt(a, "--by") ?? "",
         sort: has_flag(a, "--sort"),
+        threads: io.threads,
     }
     let load: Vec<str> = []
     add_unique(mut load, opts.ts)
@@ -880,11 +898,11 @@ priv fn cmd_bars(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
     add_unique(mut load, opts.price)
     add_unique(mut load, opts.volume)
     let t = empty_as_numeric(load_file(a.operands[0], io, load, [opts.ts.clone()], .None)?, [opts.price.clone(), opts.volume.clone()])
-    let out = bars(move t, opts)?
+    let out = bars_par(move t, opts)?
     emit_table(out, oo, out.num_rows())?
 }
 
-priv fn cmd_rolling(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+priv fn cmd_rolling(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BtsError } {
     let io = input_options(a)?
     let oo = output_options(a)?
     // --window: all digits is a row count; anything else is a time window (needs --ts).
@@ -912,6 +930,7 @@ priv fn cmd_rolling(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsErro
         min_periods: mp,
         keep: list_opt(a, "--keep")?,
         period: if rows { "" } else { wtext },
+        threads: io.threads,
     }
     if opts.sort && opts.ts.is_empty() {
         fail BtsError.Usage { msg: "--sort needs --ts (the column to sort by)" }
@@ -925,11 +944,11 @@ priv fn cmd_rolling(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsErro
     add_unique(mut load, opts.col)
     let ts_cols: Vec<str> = if opts.ts.is_empty() { [] } else { [opts.ts.clone()] }
     let t = empty_as_numeric(load_file(a.operands[0], io, load, ts_cols, .None)?, [opts.col.clone()])
-    let out = rolling(move t, opts)?
+    let out = rolling_par(move t, opts)?
     emit_table(out, oo, out.num_rows())?
 }
 
-priv fn cmd_bucket(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+priv fn cmd_bucket(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BtsError } {
     let io = input_options(a)?
     let oo = output_options(a)?
     let ts: str = required(a, "--ts")?
@@ -941,6 +960,7 @@ priv fn cmd_bucket(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError
         aggs: agg_opt(a)?,
         by: opt(a, "--by") ?? "",
         sort: has_flag(a, "--sort"),
+        threads: io.threads,
     }
     let load: Vec<str> = []
     add_unique(mut load, opts.ts)
@@ -954,11 +974,11 @@ priv fn cmd_bucket(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError
         }
     }
     let t = empty_as_numeric(load_file(a.operands[0], io, load, [opts.ts.clone()], .None)?, values)
-    let out = bucket(move t, opts)?
+    let out = bucket_par(move t, opts)?
     emit_table(out, oo, out.num_rows())?
 }
 
-priv fn cmd_groupby(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
+priv fn cmd_groupby(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BtsError } {
     let io = input_options(a)?
     let oo = output_options(a)?
     let aggs: Vec<AggSpec> = agg_opt(a)?
@@ -970,6 +990,7 @@ priv fn cmd_groupby(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsErro
         col: col,
         ops: ops,
         aggs: aggs,
+        threads: io.threads,
     }
     let load: Vec<str> = []
     add_keys(mut load, opts.by)?
@@ -985,7 +1006,7 @@ priv fn cmd_groupby(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsErro
     }
     let no_ts: Vec<str> = []
     let t = empty_as_numeric(load_file(a.operands[0], io, load, no_ts, .None)?, values)
-    let out = group_by(t, opts)?
+    let out = group_by_par(t, opts)?
     emit_table(out, oo, out.num_rows())?
 }
 
@@ -997,7 +1018,7 @@ priv fn write_help(text: str) -> u8 needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(text)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
 }
 
-priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if args.len() == 0 || is_help(args[0]) {
         return write_help(USAGE)
     }
@@ -1048,5 +1069,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 /// Process entry point.
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
-    run(args)
+    provide { std.tasks.PoolTasks } {
+        run(args)
+    }
 }

@@ -1,4 +1,4 @@
-/// Command-line parsing tests: delimiters, stdin operands, output formats.
+/// Command-line parsing tests: delimiters, stdin operands, output formats, threads.
 namespace bts
 
 test "delimiter option accepts one character or tab" {
@@ -15,13 +15,27 @@ test "delimiter option accepts one character or tab" {
 }
 
 test "delimiter and its alias parse but not together" {
-    let a = parse_args(["head", "-", "--delimiter", "|"])?
-    assert a.operands == ["-"]
-    assert input_options(a)?.delim == .Some(124u8)
-    let b = parse_args(["head", "x.csv", "--delim", "tab"])?
-    assert input_options(b)?.delim == .Some(9u8)
-    let both = parse_args(["head", "x.csv", "--delim", ";", "--delimiter", ";"])?
-    assert (try input_options(both)).is_err()
-    assert input_label("-") == "<stdin>"
-    assert input_label("a.csv") == "a.csv"
+    provide { std.tasks.PoolTasks } {
+        let a = parse_args(["head", "-", "--delimiter", "|"])?
+        assert a.operands == ["-"]
+        assert input_options(a)?.delim == .Some(124u8)
+        let b = parse_args(["head", "x.csv", "--delim", "tab"])?
+        assert input_options(b)?.delim == .Some(9u8)
+        let both = parse_args(["head", "x.csv", "--delim", ";", "--delimiter", ";"])?
+        assert (try input_options(both)).is_err()
+        assert input_label("-") == "<stdin>"
+        assert input_label("a.csv") == "a.csv"
+    }
+}
+
+test "threads option parses positive integers and rejects 0" {
+    provide { std.tasks.PoolTasks } {
+        let a = parse_args(["groupby", "x.parquet", "--by", "sym", "--col", "px", "--ops", "sum", "--threads", "4"])?
+        assert threads_opt(a)? == 4
+        let b = parse_args(["groupby", "x.parquet", "--by", "sym", "--col", "px", "--ops", "sum", "--threads", "0"])?
+        assert (try threads_opt(b)).is_err()
+        let c = parse_args(["groupby", "x.parquet", "--by", "sym", "--col", "px", "--ops", "sum"])?
+        let def: u64 = threads_opt(c)?
+        assert def >= 1 && def <= DEFAULT_MAX_THREADS
+    }
 }

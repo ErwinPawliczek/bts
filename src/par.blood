@@ -1,0 +1,39 @@
+/// Thread-count plumbing and the parallel primitive used by bts kernels.
+///
+/// `bts` keeps results independent of the thread count: work is split into independent units
+/// (Parquet row groups and columns, key groups, aligned row blocks) whose results are combined in
+/// a fixed order, so `--threads 1` and `--threads N` produce identical output. With `threads <= 1`
+/// everything runs inline on the calling thread (no pool, no forks).
+namespace bts
+
+/// Maximum worker threads `bts` uses by default (more rarely helps memory-bound kernels).
+pub const DEFAULT_MAX_THREADS: u64 = 8
+
+/// Default thread count: `std.tasks.Tasks.width()` (which respects `BLOOD_THREADS`), clamped
+/// to `[1, DEFAULT_MAX_THREADS]`.
+pub fn default_threads() -> u64 needs { std.tasks.Tasks } {
+    let w: u64 = std.tasks.Tasks.width()
+    if w == 0 { 1 }
+    else if w > DEFAULT_MAX_THREADS { DEFAULT_MAX_THREADS }
+    else { w }
+}
+
+/// Run `f(i)` for every `i` in `0..n` on at most `threads` threads; results in index order.
+/// `threads <= 1` (or `n <= 1`) runs `f` inline, in index order, without touching the pool.
+pub fn par_indexed<T: std.Portable>(threads: u64, n: u64, f: |u64| -> T from {}) -> Vec<T> needs { std.tasks.Tasks } {
+    if threads <= 1 || n <= 1 {
+        let out: Vec<T> = Vec.with_capacity(n)
+        for i in 0..n {
+            out.push(f(i))
+        }
+        return out
+    }
+    std.tasks.for_n_bounded(n, threads, f)
+}
+
+/// Split `0..n` into `parts` contiguous ranges of nearly equal length; returns `parts + 1`
+/// bounds (`bounds[k]..bounds[k + 1]` is part `k`).
+pub fn split_even(n: u64, parts: u64) -> Vec<u64> {
+    let p: u64 = if parts == 0 { 1 } else { parts }
+    [n / p * k + (if k < n % p { k } else { n % p }) for k in 0..(p + 1)]
+}
