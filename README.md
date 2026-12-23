@@ -5,7 +5,9 @@
 Parquet column loader, a fast CSV reader/writer, and an aligned terminal table printer. Stage 2 adds
 the time-series operations: backward as-of join, OHLCV time bars, rolling windows, and hash group-by.
 Stage 3 adds a labelled synthetic data generator and a reproducible benchmark suite against DuckDB,
-Polars, and a C++ reference (see [Benchmarks](#benchmarks)).
+Polars, and a C++ reference (see [Benchmarks](#benchmarks)). Phase 1A (0.3.0) adds `bool` columns,
+checked Parquet `UINT64`, as-of joins across mixed timestamp units, CSV from stdin (`-`) with
+`--delimiter`, `-o` to devices/FIFOs/stdout, and a pure-Blood Parquet writer.
 
 ## Build
 
@@ -15,11 +17,11 @@ benchmarks also need Python 3 with `duckdb`, `polars`, `pyarrow`, and `numpy`.
 ```sh
 blood check                                  # type/ownership check (workspace: bts + bench/inmem/blood)
 blood lint                                   # 0 findings (also clean under `blood lint --dead`)
-blood test                                   # native unit tests (85)
+blood test                                   # native unit tests (103)
 blood build bts.main --release -o bts        # the CLI binary ./bts
-python tests/test_io.py                      # loader differential tests (14; builds bts if stale)
+python tests/test_io.py                      # I/O differential tests (23; builds bts if stale)
 python tests/test_ops_diff.py                # randomized op differential tests vs DuckDB/Polars
-                                             #   (8 groups, 192 cases; --seeds N for more)
+                                             #   (10 groups, 352 cases; --seeds N for more)
 ```
 
 Which `blood` gets used: the Python scripts (`tests/*.py`, `bench/run_bench.py`) take `$BLOOD`
@@ -143,15 +145,17 @@ sample, those symbols have no earlier quote.
 
 ```text
 bts info FILE [--ts c1,c2] [CSV options]
-bts head FILE [-n N] [--cols c1,c2] [--format table|csv] [-o OUT.csv] [--ts c1,c2] [CSV options]
+bts head FILE [-n N] [--cols c1,c2] [--format table|csv|parquet] [-o OUT] [--ts c1,c2] [CSV options]
 bts asof LEFT RIGHT --on TS [--right-on TS] [--by KEY] [--left-cols ...] [--right-cols ...] [--sort]
 bts bars FILE --ts TS --every DUR --price PX [--volume VOL] [--by KEY] [--sort]
 bts rolling FILE --col X --window W --ops sum,mean,min,max [--by KEY] [--ts TS] [--sort]
              [--min-periods M] [--keep c1,c2]
 bts groupby FILE --by KEY --col X --ops sum,count,mean,min,max
 
-every command:  --format table|csv   -o OUT.csv   (CSV options) --delim C|tab   --no-header
+every command:  --format table|csv|parquet   -o OUT   --compression snappy|none
+                (CSV options) --delimiter C|tab (alias --delim)   --no-header
 time commands:  --ts-unit ns|us|ms|s (unit of CSV time columns)
+FILE = -        read CSV from stdin (asof: at most one side)
 ```
 
 `bts --help` and `bts COMMAND --help` (or `bts help COMMAND`) document every option.
@@ -161,6 +165,18 @@ are never decoded, and CSV records are tokenized but only the named columns are 
 parsed. CSV time columns named by
 `--on`/`--right-on`/`--ts` are parsed as timestamps automatically (ISO-8601 text, or integer ticks
 of `--ts-unit`). Table output prints every row; use `--format csv` or `-o` for large results.
+
+Input and output:
+
+- `FILE` may be `-` to read CSV from stdin (Parquet needs a seekable footer, so stdin is CSV
+  only). `asof` accepts `-` for one side; both sides `-` is a usage error.
+- `--delimiter C` (alias `--delim`; giving both is an error) takes one ASCII character such as `,`
+  `|` `;`, or `tab` / `\t`. Without it, `.tsv` inputs use tabs and everything else commas.
+- `-o OUT` writes Parquet when `OUT` ends in `.parquet`/`.pq` (or with `--format parquet`), else
+  CSV (tab-separated for `.tsv`). An explicit `--format` wins over the extension; `-o` with
+  `--format table` is an error. Regular files are replaced atomically; `/dev/null`, `/dev/stdout`,
+  FIFOs and other non-regular targets are opened and written in place; `-o -` writes to stdout.
+- `--compression snappy|none` (default `snappy`) applies to Parquet output only.
 Exit status is 0 on success, 1 on errors (bad files, unsupported features, unsorted input), 2 on
 usage errors.
 
@@ -185,17 +201,19 @@ as the CLI does:
 
 | Item | Purpose |
 |---|---|
-| `ColType` | `Int64`, `Float64`, `Timestamp { unit: TimeUnit }` (`Ns`/`Us`/`Ms`/`S`), `Utf8` |
+| `ColType` | `Int64`, `Float64`, `Timestamp { unit: TimeUnit }` (`Ns`/`Us`/`Ms`/`S`), `Utf8`, `Bool` |
 | `NullBitmap` | Arrow-layout validity bits; a column's `validity` is `.None` when it has no nulls |
 | `ValidityBuilder` | allocation-free until the first null |
 | `StringCol` | flat `bytes: Vec<u8>` + `offsets: Vec<u64>` (n + 1) — no per-row allocation |
-| `ColumnData` / `Column` | typed vectors (`Vec<i64>`, `Vec<f64>`, `StringCol`); null slots hold 0 / 0.0 / "" |
+| `ColumnData` / `Column` | typed vectors (`Vec<i64>`, `Vec<f64>`, `StringCol`, `Vec<bool>`); null slots hold 0 / 0.0 / "" / false |
 | `Table` | `num_rows`, `num_cols`, `names`, `col(name)`, `col_index`, `push_column`, `slice`, `head`, `select` |
 | `BtsError` | every failure, with `message()` (`Unsorted` for out-of-order times) |
 | `decode_parquet(bytes, label, ParquetOptions)` | column-pruned Parquet load (`columns`, `max_rows`) |
 | `parquet_info(bytes, label)` | footer-only metadata summary |
 | `parse_csv(bytes, CsvOptions)` | typed CSV load (`delimiter`, `has_header`, `columns`, `timestamp_cols`, `ts_unit`, `max_rows`) |
 | `write_csv`, `write_csv_rows` | CSV output |
+| `write_parquet(t, ParquetWriteOptions)` | Parquet output (`compression`, `row_group_rows`, `created_by`); `parse_parquet_compression` |
+| `Column.to_time_unit`, `unify_time_units`, `finer_unit` | checked timestamp unit conversion |
 | `asof_join(left, right, AsofOptions)` | backward as-of join; kernels `asof_indices`, `asof_indices_by`, `asof_indices_grouped` |
 | `bars(t, BarsOptions)` | OHLCV bars; `parse_every`, `bucket_start` |
 | `rolling(t, RollingOptions)` | rolling windows; kernel `rolling_segments(values, segments, w, min_periods, op)` |
@@ -209,19 +227,22 @@ as the CLI does:
 
 | `bts` type | From Parquet | From CSV | Used as |
 |---|---|---|---|
-| `i64` | INT32/INT64 (UINT8/16/32) | all-integer columns | times (raw ticks), keys, values |
+| `i64` | INT32/INT64 (UINT8/16/32; UINT64 when every value ≤ i64::MAX) | all-integer columns | times (raw ticks), keys, values |
 | `f64` | FLOAT/DOUBLE | numeric columns with any float, `NaN`, `inf` | values (not keys) |
 | `timestamp[ns/us/ms/s]` | TIMESTAMP, DATE (as `s`) | columns named by `--ts`/`--on`/`--right-on` (ISO-8601 or integer ticks of `--ts-unit`) | times, keys |
 | `str` (UTF-8) | BYTE_ARRAY / STRING / ENUM / JSON | everything else | keys |
+| `bool` | BOOLEAN (PLAIN, RLE, dictionary) | columns whose every non-null cell is `true`/`false` (any case) | keys (ordered false < true) |
 
 Limits:
 
 - Single-threaded, and the needed columns of each input are loaded fully into memory (peak RSS is
   roughly the decoded columns plus the result; see the benchmark tables).
-- Parquet is read-only. Results are written as CSV (`-o`/`--format csv`) or as a terminal table.
-- At most 2^32 - 1 distinct keys (group ids are `u32`). Keys must be `i64`, timestamp, or `str`.
-- `asof`/`bars`/`rolling --ts` compare times only within one type: both sides must be the same
-  timestamp unit, or both plain `i64`.
+- Results are written as a terminal table, CSV, or Parquet (see [Parquet writing](#parquet-writing)).
+- At most 2^32 - 1 distinct keys (group ids are `u32`). Keys must be `i64`, timestamp, `str`, or
+  `bool`.
+- `asof` times (and timestamp `--by` keys) of different units are upcast to the finer unit with
+  checked multiplication; a value that overflows `i64` fails with the side, column, row and value.
+  Timestamps never mix with plain `i64` times.
 - `i64` sums (`bars --volume`, `groupby sum`) fail on overflow instead of wrapping.
 - CSV type inference reads the whole file once before parsing (no sampling), so a single odd cell
   anywhere decides a column's type.
@@ -327,20 +348,39 @@ pre-sized from the footer's row counts; reading stops at the first row groups th
 | Encodings | PLAIN, PLAIN_DICTIONARY / RLE_DICTIONARY (incl. dictionary fallback), DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT |
 | Pages | DataPage V1, DataPageV2, DictionaryPage; multiple pages and row groups |
 | Nulls | REQUIRED and OPTIONAL columns (definition levels → `NullBitmap`) |
-| Types | INT32 → Int64 (UINT8/16/32 via u32), INT64 → Int64, FLOAT/DOUBLE → Float64, BYTE_ARRAY (plain/STRING/ENUM/JSON) → Utf8, TIMESTAMP(ms/us/ns) and TIMESTAMP_MILLIS/MICROS → Timestamp, DATE → Timestamp[s] |
+| Types | BOOLEAN → Bool, INT32 → Int64 (UINT8/16/32 via u32), INT64 → Int64, UINT64 → Int64 (checked), FLOAT/DOUBLE → Float64, BYTE_ARRAY (plain/STRING/ENUM/JSON) → Utf8, TIMESTAMP(ms/us/ns) and TIMESTAMP_MILLIS/MICROS → Timestamp, DATE → Timestamp[s] |
 
-Rejected with a descriptive error (never decoded wrongly): BOOLEAN, INT96, FIXED_LEN_BYTE_ARRAY,
-DECIMAL, TIME, INTERVAL, UINT64, BSON, nested/REPEATED schemas, LZ4/BROTLI/LZO, encrypted files.
+`UINT64` columns load when every loaded value is ≤ i64::MAX; otherwise the load fails naming the
+column, row and value (`u64 > i64::MAX`) instead of wrapping.
+
+Rejected with a descriptive error (never decoded wrongly): INT96, FIXED_LEN_BYTE_ARRAY, DECIMAL,
+TIME, INTERVAL, BSON, nested/REPEATED schemas, LZ4/BROTLI/LZO, encrypted files.
 Use `--cols` to load the supported columns of a file that also holds unsupported ones (nested
 schemas are rejected for the whole file). Malformed files fail cleanly; the unit tests sweep
 truncations and byte flips to check that nothing traps.
+
+### Parquet writing
+
+`-o out.parquet` (or `--format parquet`) and `write_parquet` produce a Parquet file in pure Blood
+(original code in `src/pq/writer.blood`, `thrift_write.blood`, `snappy_compress.blood`):
+
+- one flat schema of OPTIONAL columns; DataPage V1 pages with RLE/bit-packed definition levels and
+  PLAIN values; Thrift Compact Protocol page headers and footer; `PAR1` header and trailer;
+- codec SNAPPY (default) or UNCOMPRESSED (`--compression none`); row groups of up to 1,048,576 rows
+  (`row_group_rows`); column-chunk statistics carry `null_count`;
+- types: `i64` → INT64, `f64` → DOUBLE, `str` → BYTE_ARRAY/STRING, `bool` → BOOLEAN,
+  `timestamp[ms/us/ns]` → TIMESTAMP(unit, isAdjustedToUTC=false); `timestamp[s]` has no Parquet
+  unit and is written as milliseconds (checked; overflow is an error);
+- 0-row, 0-column, 1-row and multi-row-group tables are supported. `tests/test_io.py` checks that
+  pyarrow, Polars and DuckDB read every type back exactly (DuckDB widens ms timestamps to µs).
 
 ## CSV rules
 
 - Types are inferred from **every** row (first pass), then cells are parsed straight into typed,
   pre-sized columns (second pass) with no per-cell allocation for numbers: all-integer columns are
-  `Int64`, numeric columns with any float are `Float64`, anything else is `Utf8` (keeping the
-  original text). All-null and header-only columns are `Utf8`. `--ts` columns are timestamps:
+  `Int64`, numeric columns with any float are `Float64`, columns of only `true`/`false` (ASCII
+  case-insensitive, plus nulls) are `Bool`, anything else is `Utf8` (keeping the original text).
+  All-null and header-only columns are `Utf8`. `--ts` columns are timestamps:
   integer cells count `--ts-unit` ticks; text cells are ISO-8601 (`YYYY-MM-DD[(T| )HH:MM[:SS[.f]]][Z|±HH[:MM]]`,
   offsets converted to UTC; fractions finer than the unit are an error, never truncated).
 - Null: an unquoted empty cell or unquoted `null`, `NULL`, `NA`, `N/A`. A quoted cell is literal
@@ -349,7 +389,7 @@ truncations and byte flips to check that nothing traps.
 - Accepts LF and CRLF, quoted fields with embedded delimiters/quotes/newlines, a UTF-8 BOM, and a
   missing final newline. Blank lines are skipped in multi-column files. Ragged rows, unterminated
   quotes, and text after a closing quote are errors with a line number.
-- The writer prints nulls as empty cells, floats in shortest round-trip form, timestamps as
+- The writer prints nulls as empty cells, booleans as `true`/`false`, floats in shortest round-trip form, timestamps as
   ISO-8601 with the unit's fractional digits, and quotes empty strings, null tokens, and text
   containing the delimiter, a quote, CR, or LF — so `bts` CSV output reads back exactly
   (verified by `tests/test_io.py`, including Parquet → CSV → CSV byte-identity and pyarrow re-reads).
@@ -500,19 +540,28 @@ bare loop). Blood release builds also retain bounds and overflow checks that the
 
 - `blood test`: 85 native tests. That is the 45 Stage 1 loader tests plus tests of as-of kernels
   (last-duplicate rule, null times on both sides, negative times, global vs grouped by-key
-  kernels), joins (string and int keys, unmatched and null keys, empty and one-row sides, unit
-  mismatch), bars (duration units, floor of negative times, NaN/null prices and volumes, null keys,
+  kernels), joins (string and int keys, unmatched and null keys, empty and one-row sides, mixed
+  units), bars (duration units, floor of negative times, NaN/null prices and volumes, null keys,
   empty/one row), rolling (brute-force comparison over many windows with NaNs and `min_periods`,
   infinities, per-key order, window > N, window 0, empty/one row), group-by (null-key group, NaN
   skipping, int overflow, empty), key interning, radix argsort, order checks, and unsorted
-  rejection + `--sort` for every time operation.
+  rejection + `--sort` for every time operation. Phase 1A raised this to 103: bool CSV inference
+  and Parquet BOOLEAN (PLAIN and RLE), checked UINT64, mixed-unit as-of upcasting and overflow,
+  bool keys, `--delimiter` parsing, Snappy compressor and Thrift writer round trips, and
+  `write_parquet` → `decode_parquet` round trips for every type, null pattern, codec, empty/one-row
+  tables and multiple row groups.
+- `tests/test_io.py` (23 tests) also covers `-o /dev/null`/FIFO/`-`, every Parquet integer/float/
+  date/bool type from three writers, UINT64 overflow, stdin input for every command, delimiters and
+  `.tsv`, and the Parquet writer read back exactly by pyarrow, Polars and DuckDB (including 0 rows,
+  1 row, and 2.5M rows in 3 row groups).
 - `tests/test_ops_diff.py`: randomized datasets written as Parquet (random codecs and row-group
   sizes) and CSV (ISO or integer times) go through the CLI, and every cell is compared with DuckDB
   and Polars (which are first cross-checked against each other or a bisect reference): as-of with
   and without keys (interleaved and grouped layouts), bars with and without keys (pre-epoch times,
   int/float prices and volumes), rolling sum/mean/min/max with and without keys (`min_periods`,
   windows up to N + 10), group-by on int and string keys, unsorted rejection and `--sort`, plus
-  CLI help/usage/exit-code checks. `--seeds 30` runs 720 cases.
+  CLI help/usage/exit-code checks, as-of across all 12 mixed timestamp-unit pairs, and every op's
+  Parquet output (`-o x.parquet`) read by Polars and DuckDB.
 
 ## Layout
 
@@ -531,10 +580,11 @@ src/column.blood       TimeUnit, ColType, NullBitmap, ValidityBuilder, StringCol
 src/table.blood        Table
 src/format.blood       civil dates, ISO-8601 timestamps, float formatting
 src/csv_io.blood       CSV reader/writer, table printer
-src/parquet_io.blood   Parquet type mapping, loader, metadata summary
+src/parquet_io.blood   Parquet type mapping, loader, metadata summary, write_parquet
 src/pq/                Parquet internals (namespace bts.pq), adapted from Blood pkg/parquet (MIT)
+src/pq/writer.blood, thrift_write.blood, snappy_compress.blood   Parquet writer (original bts code)
 src/*_tests.blood      native unit tests
-tests/test_io.py       loader end-to-end differential tests (pyarrow, Polars, DuckDB)
+tests/test_io.py       reader/writer/CLI I/O end-to-end differential tests (pyarrow, Polars, DuckDB)
 tests/test_ops_diff.py randomized differential tests of asof/bars/rolling/groupby (DuckDB, Polars)
 tests/make_fixtures.py regenerates tests/fixtures/*.parquet used by the native tests
 scripts/gen_sample.py  labelled synthetic trades/quotes generator (Parquet, CSV, raw arrays)
@@ -549,4 +599,5 @@ bench/data/, bench/bin/, bench/tmp/, data/   generated data, binaries, scratch (
 
 `src/pq/` adapts code from Blood's `pkg/parquet` (Copyright (c) 2026 Anomaly, MIT License). See
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the file-by-file list, changes, and the full
-license text.
+license text. The Parquet writer (`src/pq/writer.blood`, `thrift_write.blood`,
+`snappy_compress.blood`) is original `bts` code; Blood's `pkg/snappy` is not used.
