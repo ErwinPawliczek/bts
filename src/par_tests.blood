@@ -114,3 +114,19 @@ test "parallel ops match 1-thread identically on 70k rows" {
         assert ak1 == ak4
     }
 }
+
+test "group_by_parquet_par matches group_by on multi-row-group Parquet at 1T and 4T" {
+    provide { std.tasks.PoolTasks } {
+        let t = make_par_table(30_000)?
+        let bytes = write_parquet_par(t, ParquetWriteOptions { compression: .Snappy, row_group_rows: 5_000, threads: 4 })?
+        let expected = group_by(t, GroupByOptions { by: "sym", col: "px", ops: [.Sum, .Count, .Mean, .Min, .Max] })?
+        let r1 = group_by_parquet_par(bytes.view_of(), "mem.parquet", GroupByOptions { by: "sym", col: "px", ops: [.Sum, .Count, .Mean, .Min, .Max], threads: 1 })?
+        let r4 = group_by_parquet_par(bytes.view_of(), "mem.parquet", GroupByOptions { by: "sym", col: "px", ops: [.Sum, .Count, .Mean, .Min, .Max], threads: 4 })?
+        assert r1 == expected
+        assert r4 == expected
+        // Multi-column key + --agg
+        let exp2 = group_by(t, GroupByOptions { by: "sym,qty", aggs: [AggSpec { op: .Sum, col: "px" }, AggSpec { op: .Count, col: "px" }] })?
+        let m4 = group_by_parquet_par(bytes.view_of(), "mem.parquet", GroupByOptions { by: "sym,qty", aggs: [AggSpec { op: .Sum, col: "px" }, AggSpec { op: .Count, col: "px" }], threads: 4 })?
+        assert m4 == exp2
+    }
+}

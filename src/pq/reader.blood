@@ -193,6 +193,138 @@ pub fn materialize_chunk(
     }
 }
 
+/// Dictionary-encoded column chunk: the dictionary as a `bts.Column` (with a trailing null
+/// entry when the chunk contains nulls) plus one `u32` dictionary code per row.
+pub struct DictChunk {
+    pub dict: bts.Column,
+    pub codes: Vec<u32>,
+}
+
+/// Decode a column chunk without expanding dictionary entries to per-row values. Returns `.None`
+/// if the chunk has no dictionary page or any data page uses a non-dictionary encoding (caller
+/// should fall back to [[materialize_chunk]]).
+pub fn try_decode_dict_chunk(
+    file: [u8],
+    meta: FileMetaData,
+    rg_idx: u64,
+    col_idx: u64,
+    target: Target,
+    ty: bts.ColType,
+    name: str,
+    mut sc: Scratch,
+) -> Option<DictChunk> fails { Error } {
+    let (codec, nvals, start, clen) = chunk_location(meta, rg_idx, col_idx, file.len())?
+    let pt: PhysicalType = meta.leaves[col_idx].phys_type
+    let is_opt: bool = meta.leaves[col_idx].repetition == .Optional
+    let chunk: [u8] = file[start..start + clen]
+    sc.dict.present = false
+    sc.dict.len = 0
+    let codes: Vec<u32> = Vec.with_capacity(nvals)
+    let has_nulls: bool = false
+    let pos: u64 = 0
+    let rows: u64 = 0
+    while rows < nvals {
+        if pos >= chunk.len() {
+            fail .Truncated
+        }
+        let (hdr, body_off) = parse_page_header(chunk, pos)?
+        let comp: u64 = hdr.compressed_page_size.to_u64()
+        let body: [u8] = chunk[body_off..body_off + comp]
+        pos = body_off + comp
+        if hdr.page_type == .DictionaryPage {
+            load_dictionary_page(hdr, body, codec, pt, target, mut sc)?
+            continue
+        }
+        if hdr.page_type == .IndexPage {
+            continue
+        }
+        if !sc.dict.present {
+            return .None
+        }
+        let pp = prepare_data_page(hdr, body, codec, is_opt, mut sc.page_buf, mut sc.zstd, mut sc.def_bits)?
+        if pp.num_values > nvals - rows {
+            fail .InvalidPage
+        }
+        if pp.encoding != .RleDictionary && pp.encoding != .PlainDictionary {
+            return .None
+        }
+        let vals: [u8] = if pp.in_page_buf {
+            sc.page_buf.view_of()[pp.val_start..pp.val_start + pp.val_len]
+        } else {
+            body[pp.val_start..pp.val_start + pp.val_len]
+        }
+        let dl: u64 = sc.dict.len
+        let null_code: u32 = dl.to_u32()
+        if pp.non_null > 0 {
+            if vals.len() < 1 {
+                fail .Truncated
+            }
+            let bw: u64 = vals[0].to_u64()
+            let _ = decode_rle_u32(vals[1..vals.len()], bw, pp.non_null, mut sc.codes)?
+            for c in sc.codes {
+                if c.to_u64() >= dl {
+                    fail .InvalidDictionary
+                }
+            }
+        } else {
+            sc.codes.clear()
+        }
+        if pp.all_valid {
+            for c in sc.codes {
+                codes.push(c)
+            }
+        } else {
+            has_nulls = true
+            let k: u64 = 0
+            for i in 0..pp.num_values {
+                let valid: bool = ((sc.def_bits[i >> 6] >> (i & 63)) & 1u64) != 0u64
+                if valid {
+                    codes.push(sc.codes[k])
+                    k += 1
+                } else {
+                    codes.push(null_code)
+                }
+            }
+        }
+        rows += pp.num_values
+    }
+    if !sc.dict.present {
+        return .None
+    }
+    let dl: u64 = sc.dict.len
+    let vb = bts.ValidityBuilder.new(dl + (if has_nulls { 1 } else { 0 }))
+    vb.push_valid_run(dl)
+    let data: bts.ColumnData = match ty {
+        .Int64 => {
+            let v: Vec<i64> = sc.dict.ints.clone()
+            if has_nulls { v.push(0i64); vb.push_null_run(1) }
+            .Int64 { v: move v }
+        },
+        .Timestamp { unit } => {
+            let v: Vec<i64> = sc.dict.ints.clone()
+            if has_nulls { v.push(0i64); vb.push_null_run(1) }
+            .Timestamp { v: move v, unit: unit }
+        },
+        .Float64 => {
+            let v: Vec<f64> = sc.dict.floats.clone()
+            if has_nulls { v.push(0.0); vb.push_null_run(1) }
+            .Float64 { v: move v }
+        },
+        .Utf8 => {
+            let s: bts.StringCol = sc.dict.strs.clone()
+            if has_nulls { s.push_empty(); vb.push_null_run(1) }
+            .Utf8 { s: move s }
+        },
+        .Bool => {
+            let v: Vec<bool> = sc.dict.bools.clone()
+            if has_nulls { v.push(false); vb.push_null_run(1) }
+            .Bool { v: move v }
+        },
+    }
+    let col = bts.Column { name: name.clone(), data: move data, validity: vb.finish() }
+    .Some(DictChunk { dict: move col, codes: move codes })
+}
+
 /// Expand `dense` non-null values to `n` rows using the definition bitset `def_bits`.
 priv fn scatter_with_nulls(
     target: Target,

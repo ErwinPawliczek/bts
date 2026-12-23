@@ -1004,9 +1004,17 @@ priv fn cmd_groupby(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
             add_unique(mut values, s.col)
         }
     }
-    let no_ts: Vec<str> = []
-    let t = empty_as_numeric(load_file(a.operands[0], io, load, no_ts, .None)?, values)
-    let out = group_by_par(t, opts)?
+    let buf = read_input(a.operands[0])?
+    let out: Table = if bts.pq.looks_like_parquet(buf.view_of()) {
+        if io.explicit_csv {
+            fail BtsError.Usage { msg: "CSV options (--delimiter, --no-header, --ts-unit) do not apply to Parquet file '${input_label(a.operands[0])}'" }
+        }
+        group_by_parquet_par(buf.view_of(), input_label(a.operands[0]), opts)?
+    } else {
+        let no_ts: Vec<str> = []
+        let t = empty_as_numeric(load_bytes(buf.view_of(), a.operands[0], io, load, no_ts, .None)?, values)
+        group_by_par(t, opts)?
+    }
     emit_table(out, oo, out.num_rows())?
 }
 
