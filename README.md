@@ -159,7 +159,7 @@ bts head FILE [-n N] [--cols c1,c2] [--format table|csv|parquet] [-o OUT] [--ts 
 bts asof LEFT RIGHT --on TS [--right-on TS] [--by KEYS] [--left-cols ...] [--right-cols ...] [--sort]
 bts bars FILE --ts TS --every DUR --price PX [--volume VOL] [--by KEYS] [--sort]
 bts bucket FILE --ts TS --every DUR --agg OP:COL[,OP:COL...] [--agg ...] [--by KEYS] [--sort]
-bts rolling FILE --col X --window W --ops sum,mean,min,max [--by KEYS] [--ts TS] [--sort]
+bts rolling FILE --col X --window W|DUR --ops sum,mean,min,max,count [--by KEYS] [--ts TS] [--sort]
              [--min-periods M] [--keep c1,c2]
 bts groupby FILE --by KEYS (--col X --ops sum,count,mean,min,max,first,last | --agg OP:COL,...)
 
@@ -196,6 +196,7 @@ usage errors.
 $ bts asof trades.parquet quotes.parquet --on ts --by sym --right-cols bid,ask
 $ bts bars trades.parquet --ts ts --every 5m --price px --volume qty --by sym -o bars.csv
 $ bts rolling trades.parquet --col px --window 100 --ops mean,min,max --by sym --ts ts
+$ bts rolling trades.parquet --col px --window 5m --ops mean,max,count --by sym --ts ts
 $ bts groupby trades.parquet --by sym --col qty --ops sum,count,mean
 $ bts bars trades.parquet --ts ts --every 1m --price px --by sym,venue
 $ bts bucket trades.parquet --ts ts --every 5m --by sym --agg first:px,last:px,sum:qty --agg count:qty
@@ -231,7 +232,7 @@ as the CLI does:
 | `Column.to_time_unit`, `unify_time_units`, `finer_unit` | checked timestamp unit conversion |
 | `asof_join(left, right, AsofOptions)` | backward as-of join; kernels `asof_indices`, `asof_indices_by`, `asof_indices_grouped` |
 | `bars(t, BarsOptions)` | OHLCV bars; `parse_every`, `bucket_start` |
-| `rolling(t, RollingOptions)` | rolling windows; kernel `rolling_segments(values, segments, w, min_periods, op)` |
+| `rolling(t, RollingOptions)` | rolling windows by rows (`window`) or time (`period`); kernels `rolling_segments(values, segments, w, min_periods, op)` and `rolling_time_segments(times, values, segments, w, min_periods, op)` |
 | `group_by(t, GroupByOptions)` | hash group-by: `ops` of `col` and/or `aggs: Vec<AggSpec>` (`AggOp`, `parse_agg_ops`, `parse_agg_specs`) |
 | `bucket(t, BucketOptions)` | time buckets with any aggregates (`ts`, `every`, `aggs`, `by`, `sort`) |
 | `aggregate(t, specs, gids, groups, order)` | the shared per-group aggregation engine (`sum`/`count`/`mean`/`min`/`max`/`first`/`last`) |
@@ -275,8 +276,10 @@ Ordering and ties (all deterministic):
 - `bars`, `bucket`: `open`/`close` and `first`/`last` are the first/last valid values in input
   order within the bucket (so among equal times, input order decides). Output is ordered by
   bucket, then key.
-- `rolling`: windows are by row position in input order (within the key); ties in time do not
-  matter.
+- `rolling`: row windows (`--window 100`) are by row position in input order (within the key);
+  ties in time do not matter. Time windows (`--window 5m`) are `[t - W, t]` with **both ends
+  inclusive**, and rows with equal times share one window (it includes tied rows after the current
+  one).
 - `groupby`, `bars --by`, `bucket --by`: keys are ordered as integers ascending, `false < true`, or strings
   bytewise, the null key last. Composite keys are ordered lexicographically, column by column, a
   null value last within its column.
@@ -376,9 +379,24 @@ OHLCV kernel.
 
 ### `rolling`: rolling windows
 
-The window is the current row and the `W - 1` rows before it (within the key; rows keep input
-order with `--by`). Nulls and NaNs are ignored; a window with fewer than `--min-periods` (default
-1) valid values gives null. Outputs are `f64` columns `<col>_rolling_<op>`.
+`--window` takes a **row count** (`--window 100`: the current row and the 99 rows before it) or a
+**time window** (`--window 100ms`, `5m`, `1h`, ...; units `ns us ms s m h d`; needs `--ts` naming a
+timestamp column). Windows never cross keys (`--by`, single or composite), and rows keep input
+order. Ops: `sum`, `mean`, `min`, `max`, `count` (valid values). Nulls and NaNs are ignored; a
+window with fewer than `--min-periods` (default 1) valid values gives null — for `count` too, so a
+window with no valid values is null rather than 0. Outputs are `<col>_rolling_<op>` (`f64`;
+`count` is `i64`).
+
+**Time-window boundary rule: `[t - W, t]`, inclusive at both ends.** Row `i` with time `t`
+aggregates every row of its key whose time `t'` satisfies `t - W <= t' <= t`. This is exactly
+DuckDB's SQL-standard `RANGE BETWEEN INTERVAL W PRECEDING AND CURRENT ROW` and Polars'
+`rolling(index_column=..., period=W, closed="both")` (not Polars' default `closed="right"`, which
+is `(t - W, t]`). As in SQL `RANGE` frames, rows with equal times are peers: they share one
+window, which includes tied rows that come after the current row. Rows with a null time get null
+results and belong to no window. Input must be sorted by time within each key (checked; `--sort`
+sorts it). Both rules are verified cell by cell against DuckDB and Polars (`test_rolling_time`).
+
+Row windows:
 
 - `min`/`max`: van Herk–Gil–Werman. Blocks of `W` rows; a backward pass stores suffix minima, a
   forward pass keeps the prefix minimum, and each window is `min(suffix[i-W+1], prefix[i])`. That
@@ -391,6 +409,15 @@ order with `--by`). Nulls and NaNs are ignored; a window with fewer than `--min-
   exact integer count per window.
 - Per key: one stable counting sort gathers each key's rows contiguously, the kernels run per
   segment, and results scatter back to input order.
+
+Time windows (`rolling_time_segments`): a two-stack sliding window, amortized O(1) per row for any
+`W`. The window `[lo, hi)` is split at `mid`: `suffix[k]` holds the aggregate of rows `k..mid`
+(front stack) and one running value the aggregate of `mid..hi` (back). A run of peers enters at
+`hi`; rows older than `t - W` leave at `lo`; when the front empties it is rebuilt from `[lo, hi)`
+right to left, so each row is rebuilt at most once. Every result is `suffix[lo] (op) back`: sums
+never subtract (no drift; an `inf` leaving the window leaves no `NaN` behind) and `min`/`max` need
+no deque. Counts are exact integers. The same per-key gather/scatter as row windows applies (rows
+with a null time are left out of every segment).
 
 ### `groupby`: hash group-by
 
@@ -619,7 +646,10 @@ bare loop). Blood release builds also retain bounds and overflow checks that the
   keys with nulls, first-appearance ids, lexicographic order with nulls last, single-key parity
   with `KeyIndex`, probes of absent combinations, the hashed fold against brute force, and
   `groupby`/`bars`/`rolling`/`asof` with two key columns (including per-key order errors naming
-  `(A, 1)` and a mixed-unit timestamp key). `src/bucket_tests.blood` covers `--agg` parsing, every
+  `(A, 1)` and a mixed-unit timestamp key). `src/rolling_time_tests.blood` compares time windows
+  with brute force (ties, gaps, NaN, several widths and min periods, three segments), pins the
+  DuckDB/Polars example (`[t - W, t]`, peers share a window), composite keys with null times,
+  infinities entering and leaving, errors, and rolling `count`. `src/bucket_tests.blood` covers `--agg` parsing, every
   op on every type (null/NaN skipping, unsupported combinations, `i64` overflow), and `bucket`
   with and without (composite) keys, null times, pre-epoch buckets, `--sort`, and empty input.
 - `tests/test_io.py` (23 tests) also covers `-o /dev/null`/FIFO/`-`, every Parquet integer/float/
@@ -637,6 +667,10 @@ bare loop). Blood release builds also retain bounds and overflow checks that the
   rolling and group-by on 2-3 key columns mixing str/i64/bool (and timestamp in Parquet) with
   nulls, interleaved and grouped layouts, unsorted input with `--sort`, checked against DuckDB
   (`GROUP BY`/`PARTITION BY`/`ASOF JOIN` on every key column) and Polars (`by=[...]`/`.over([...])`).
+  `test_rolling_time` runs `--window DUR --ts` (no, one, and composite keys; duplicate and null
+  times; gaps from µs to minutes; null and NaN values; `--min-periods`; shuffled input with
+  `--sort`) against DuckDB `RANGE BETWEEN INTERVAL ... PRECEDING AND CURRENT ROW` over `TIMESTAMP`,
+  cross-checked with Polars `rolling(closed="both", group_by=...)`.
   `test_bucket` and `test_groupby_agg` draw random `--agg` specs over f64/i64/str/bool (and
   timestamp in Parquet) columns with nulls and NaNs, split over repeated `--agg` options, with no,
   one, or composite keys and shuffled input with `--sort`, checked against DuckDB (`FILTER`,
@@ -653,7 +687,7 @@ src/reorder.blood      order checks, stable radix argsort, Column/Table gathers
 src/asof.blood         backward as-of join
 src/bars.blood         time buckets and OHLCV bars
 src/bucket.blood       time buckets with any aggregates
-src/rolling.blood      rolling windows (van Herk-Gil-Werman)
+src/rolling.blood      rolling windows: rows (van Herk-Gil-Werman) and time (two-stack)
 src/groupby.blood      hash group-by and the shared aggregation engine (AggOp, AggSpec, aggregate)
 src/error.blood        BtsError
 src/column.blood       TimeUnit, ColType, NullBitmap, ValidityBuilder, StringCol, ColumnData, Column

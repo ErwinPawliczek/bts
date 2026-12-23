@@ -1,7 +1,14 @@
-/// Rolling windows over the last `W` rows (the current row and `W - 1` before it, within each
-/// key when `by` is given): `sum`, `mean`, `min`, `max`.
+/// Rolling windows (within each key when `by` is given): `sum`, `mean`, `min`, `max`, `count`.
 ///
-/// Algorithm: the van Herk-Gil-Werman block scan. Rows are cut into blocks of `W` (per
+/// Two window kinds:
+/// - **Row windows** (`window: W`): the current row and the `W - 1` rows before it.
+/// - **Time windows** (`period`, e.g. `5m`): every row whose time `t'` satisfies
+///   `t - period <= t' <= t`, both ends **inclusive** — DuckDB `RANGE BETWEEN period PRECEDING AND
+///   CURRENT ROW` and Polars `rolling(period=..., closed="both")`. Rows with equal times are peers
+///   and share one window (it includes tied rows after the current one, as in SQL `RANGE`). Rows
+///   with a null time get null results and belong to no window. See [[rolling_time_segments]].
+///
+/// Row-window algorithm: the van Herk-Gil-Werman block scan. Rows are cut into blocks of `W` (per
 /// segment). A backward pass stores each row's suffix aggregate up to its block end; a forward
 /// pass keeps the prefix aggregate from its block start. A window `[i - W + 1, i]` covers at
 /// most two blocks, so its result is `suffix[i - W + 1] (op) prefix[i]`: O(N) regardless of
@@ -12,7 +19,7 @@
 /// leaving the window cannot poison later results.
 ///
 /// Nulls and NaNs are missing values: they are skipped, and a row whose window holds fewer than
-/// `min_periods` valid values is null. With no missing values and `min_periods == 1` the
+/// `min_periods` valid values is null (for every op, `count` included). With no missing values and `min_periods == 1` the
 /// kernels run on the raw slice with no extra pass (the fast path).
 namespace bts
 
@@ -23,19 +30,22 @@ pub enum RollOp {
     Mean,
     Min,
     Max,
+    /// Number of valid (non-null, non-NaN) values in the window (an `Int64` output column).
+    Count,
 }
 
-/// `sum`, `mean`, `min`, `max`.
+/// `sum`, `mean`, `min`, `max`, `count`.
 pub fn RollOp.label(op: RollOp) -> str {
     match op {
         .Sum => "sum",
         .Mean => "mean",
         .Min => "min",
         .Max => "max",
+        .Count => "count",
     }
 }
 
-/// Parse a comma-separated list of rolling ops (`sum,mean,min,max`).
+/// Parse a comma-separated list of rolling ops (`sum,mean,min,max,count`).
 pub fn parse_roll_ops(s: str) -> Vec<RollOp> fails { BtsError } {
     let out: Vec<RollOp> = Vec.new()
     for part in s.split(",") {
@@ -44,14 +54,15 @@ pub fn parse_roll_ops(s: str) -> Vec<RollOp> fails { BtsError } {
             else if p == "mean" { .Mean }
             else if p == "min" { .Min }
             else if p == "max" { .Max }
-            else { fail BtsError.Usage { msg: "unknown rolling op '$p' (expected sum, mean, min, max)" } }
+            else if p == "count" { .Count }
+            else { fail BtsError.Usage { msg: "unknown rolling op '$p' (expected sum, mean, min, max, count)" } }
         if out.contains(op) {
             fail BtsError.Usage { msg: "rolling op '$p' listed twice" }
         }
         out.push(op)
     }
     if out.is_empty() {
-        fail BtsError.Usage { msg: "--ops needs at least one of sum, mean, min, max" }
+        fail BtsError.Usage { msg: "--ops needs at least one of sum, mean, min, max, count" }
     }
     out
 }
@@ -60,7 +71,7 @@ pub fn parse_roll_ops(s: str) -> Vec<RollOp> fails { BtsError } {
 pub struct RollingOptions {
     /// Value column (`Float64` or `Int64`; computed as `f64`).
     pub col: str
-    /// Window length in rows (`>= 1`; may exceed the row count).
+    /// Window length in rows (`>= 1`; may exceed the row count). Ignored when `period` is set.
     pub window: u64
     /// Aggregates to compute, in output order.
     pub ops: Vec<RollOp>
@@ -71,10 +82,15 @@ pub struct RollingOptions {
     pub ts: str = ""
     /// Sort unsorted input (stably, by `ts`) instead of failing.
     pub sort: bool = false
-    /// Minimum valid values in a window for a non-null result (`1..=window`).
+    /// Minimum valid values in a window for a non-null result (`1..=window`; `>= 1` for time
+    /// windows).
     pub min_periods: u64 = 1
     /// Columns to copy into the output before the results; empty means `ts`, `by`, `col`.
     pub keep: Vec<str> = []
+    /// Time window instead of a row count: `100ms`, `5m`, `1h`, ... (units `ns us ms s m h d`) or
+    /// an integer in the `ts` column's ticks. Windows are `[t - period, t]` of `ts`, which is
+    /// then required. Empty for row windows.
+    pub period: str = ""
 }
 
 /// Rolling results: one value per row and per-row validity (empty when every row is valid).
@@ -227,15 +243,47 @@ priv fn run_kernel(op: RollOp, x: [f64], segs: [u64], w: u64) -> Vec<f64> {
             .Min => vhgw_min(x, a, b, w, mut suf, mut out),
             .Max => vhgw_max(x, a, b, w, mut suf, mut out),
             .Sum | .Mean => block_sum(x, a, b, w, mut suf, mut out),
+            .Count => {},
         }
     }
     out
+}
+
+/// Rolling `count` of valid values in row windows of `w` (null below `mp`).
+priv fn rolling_count_rows(x: [f64], segs: [u64], w: u64, mp: u64) -> RollResult {
+    let n: u64 = x.len()
+    let vals: Vec<f64> = Vec.filled(n, 0.0)
+    let valid: Vec<bool> = Vec.filled(n, false)
+    let all_valid: bool = true
+    for k in 0..(segs.len() - 1) {
+        let a: u64 = segs[k]
+        let c: u64 = 0
+        for i in a..segs[k + 1] {
+            if !x[i].is_nan() {
+                c += 1
+            }
+            if i >= a + w && !x[i - w].is_nan() {
+                c -= 1
+            }
+            let ok: bool = c >= mp && c > 0
+            valid[i] = ok
+            if ok {
+                vals[i] = c.to_f64()
+            } else {
+                all_valid = false
+            }
+        }
+    }
+    RollResult { values: move vals, valid: if all_valid { [] } else { move valid } }
 }
 
 /// Rolling `op` with window `w >= 1` and `min_periods` `mp >= 1` over each segment
 /// `[segs[k], segs[k + 1])` of `x` (NaN marks a missing value; `segs` starts at 0 and ends at
 /// `x.len()`).
 pub fn rolling_segments(x: [f64], segs: [u64], w: u64, mp: u64, op: RollOp) -> RollResult {
+    if op == .Count {
+        return rolling_count_rows(x, segs, w, mp)
+    }
     let n: u64 = x.len()
     let has_nan: bool = for v in x {
         if v.is_nan() {
@@ -259,11 +307,7 @@ pub fn rolling_segments(x: [f64], segs: [u64], w: u64, mp: u64, op: RollOp) -> R
         return RollResult { values: move vals, valid: [] }
     }
     // Missing values become the op's identity; counts decide validity.
-    let fill: f64 = match op {
-        .Sum | .Mean => 0.0,
-        .Min => std.f64.INFINITY,
-        .Max => std.f64.NEG_INFINITY,
-    }
+    let fill: f64 = roll_identity(op)
     let xs: Vec<f64> = [if v.is_nan() { fill } else { v } for v in x]
     let vals: Vec<f64> = run_kernel(op, xs, segs, w)
     let valid: Vec<bool> = Vec.filled(n, false)
@@ -293,15 +337,161 @@ pub fn rolling_segments(x: [f64], segs: [u64], w: u64, mp: u64, op: RollOp) -> R
     RollResult { values: move vals, valid: if all_valid { [] } else { move valid } }
 }
 
-/// Rolling windows over `t` (see [[RollingOptions]]). Output: the `keep` columns, then one
-/// `Float64` column `<col>_rolling_<op>` per op, one row per input row (input order, or time
-/// order when `sort` reordered rows).
-pub fn rolling(move t: Table, opts: RollingOptions) -> Table fails { BtsError } {
-    if opts.window == 0 {
-        fail BtsError.Invalid { msg: "rolling window must be at least 1 row" }
+/// Identity of `op`'s combine (`0` for sums and counts, `+inf` for min, `-inf` for max).
+@inline
+priv fn roll_identity(op: RollOp) -> f64 {
+    match op {
+        .Sum | .Mean | .Count => 0.0,
+        .Min => std.f64.INFINITY,
+        .Max => std.f64.NEG_INFINITY,
     }
-    if opts.min_periods == 0 || opts.min_periods > opts.window {
-        fail BtsError.Invalid { msg: "min_periods must be between 1 and the window (${opts.window}), got ${opts.min_periods}" }
+}
+
+/// `op`'s associative combine.
+@inline
+priv fn roll_combine(op: RollOp, a: f64, b: f64) -> f64 {
+    match op {
+        .Sum | .Mean | .Count => a + b,
+        .Min => if b < a { b } else { a },
+        .Max => if b > a { b } else { a },
+    }
+}
+
+/// Rolling `op` over **time** windows in each segment `[segs[k], segs[k + 1])`: row `i` covers
+/// every row `j` of its segment with `ts[i] - w <= ts[j] <= ts[i]` (`w >= 0` ticks; both ends
+/// inclusive, so equal times are peers sharing one window). `ts` must be non-null and
+/// non-decreasing within each segment; NaN in `x` marks a missing value, and a window with fewer
+/// than `mp >= 1` valid values is null.
+///
+/// Two-stack sliding window (amortized O(1) per row, any `w`): the window `[lo, hi)` is split at
+/// `mid`; `suf[k]` holds the aggregate of `x[k..mid)` (the front stack) and `back` the aggregate
+/// of `x[mid..hi)`. Rows enter at `hi` (one combine) and leave at `lo`; when the front runs empty
+/// it is rebuilt from `[lo, hi)` right to left, so each row is rebuilt at most once. A result is
+/// `suf[lo] (op) back`: sums never subtract (no drift; an infinity leaving the window leaves no
+/// NaN behind), and min/max need no deque.
+pub fn rolling_time_segments(ts: [i64], x: [f64], segs: [u64], w: i64, mp: u64, op: RollOp) -> RollResult {
+    let n: u64 = x.len()
+    let id: f64 = roll_identity(op)
+    let xs: Vec<f64> = [if v.is_nan() { id } else { v } for v in x]
+    let vals: Vec<f64> = Vec.filled(n, 0.0)
+    let valid: Vec<bool> = Vec.filled(n, false)
+    let suf: Vec<f64> = Vec.filled(n, 0.0)
+    let all_valid: bool = true
+    for k in 0..(segs.len() - 1) {
+        let b: u64 = segs[k + 1]
+        let lo: u64 = segs[k]
+        let mid: u64 = lo
+        let hi: u64 = lo
+        let back: f64 = id
+        let cnt: u64 = 0
+        let i: u64 = lo
+        while i < b {
+            let t: i64 = ts[i]
+            // The peers of row i: rows [i, e) share its time and its window.
+            let e: u64 = i + 1
+            while e < b && ts[e] == t {
+                e += 1
+            }
+            while hi < e {
+                back = roll_combine(op, back, xs[hi])
+                if !x[hi].is_nan() {
+                    cnt += 1
+                }
+                hi += 1
+            }
+            let lb: i64 = if t < std.i64.MIN + w { std.i64.MIN } else { t - w }
+            // ts[i] >= lb, so lo never passes i.
+            while ts[lo] < lb {
+                if lo == mid {
+                    let acc: f64 = id
+                    let q: u64 = hi
+                    while q > lo {
+                        q -= 1
+                        acc = roll_combine(op, xs[q], acc)
+                        suf[q] = acc
+                    }
+                    mid = hi
+                    back = id
+                }
+                if !x[lo].is_nan() {
+                    cnt -= 1
+                }
+                lo += 1
+            }
+            let r: f64 = if lo < mid { roll_combine(op, suf[lo], back) } else { back }
+            let ok: bool = cnt >= mp && cnt > 0
+            let v: f64 = if !ok {
+                0.0
+            } else if op == .Mean {
+                r / cnt.to_f64()
+            } else if op == .Count {
+                cnt.to_f64()
+            } else {
+                r
+            }
+            if !ok {
+                all_valid = false
+            }
+            for j in i..e {
+                vals[j] = v
+                valid[j] = ok
+            }
+            i = e
+        }
+    }
+    RollResult { values: move vals, valid: if all_valid { [] } else { move valid } }
+}
+
+/// Rows split into contiguous segments: a stable counting sort of rows by group (`gids` empty:
+/// one segment), leaving out rows that are null in `skip`. Returns (rows in segment order,
+/// segment bounds).
+priv fn segment_rows(n: u64, gids: [u32], groups: u64, skip: Option<NullBitmap>) -> (Vec<u64>, Vec<u64>) {
+    let has_skip: bool = skip.is_some()
+    let keyed: bool = gids.len() > 0
+    let nseg: u64 = if keyed { groups } else { 1 }
+    let segs: Vec<u64> = Vec.filled(nseg + 1, 0u64)
+    for i in 0..n {
+        if has_skip && skip is .Some(bm) && bm.is_null(i) {
+            continue
+        }
+        let g: u64 = if keyed { gids[i].to_u64() } else { 0 }
+        segs[g + 1] += 1
+    }
+    for g in 0..nseg {
+        segs[g + 1] += segs[g]
+    }
+    let cursor: Vec<u64> = segs.clone()
+    let order: Vec<u64> = Vec.filled(segs[nseg], 0u64)
+    for i in 0..n {
+        if has_skip && skip is .Some(bm) && bm.is_null(i) {
+            continue
+        }
+        let g: u64 = if keyed { gids[i].to_u64() } else { 0 }
+        order[cursor[g]] = i
+        cursor[g] += 1
+    }
+    (order, segs)
+}
+
+/// Rolling windows over `t` (see [[RollingOptions]]). Output: the `keep` columns, then one
+/// column `<col>_rolling_<op>` per op (`Float64`; `Int64` for `count`), one row per input row
+/// (input order, or time order when `sort` reordered rows).
+pub fn rolling(move t: Table, opts: RollingOptions) -> Table fails { BtsError } {
+    let timed: bool = !opts.period.is_empty()
+    if timed {
+        if opts.ts.is_empty() {
+            fail BtsError.Usage { msg: "a time window ('${opts.period}') needs a time column (--ts)" }
+        }
+        if opts.min_periods == 0 {
+            fail BtsError.Invalid { msg: "min_periods must be at least 1" }
+        }
+    } else {
+        if opts.window == 0 {
+            fail BtsError.Invalid { msg: "rolling window must be at least 1 row" }
+        }
+        if opts.min_periods == 0 || opts.min_periods > opts.window {
+            fail BtsError.Invalid { msg: "min_periods must be between 1 and the window (${opts.window}), got ${opts.min_periods}" }
+        }
     }
     if opts.ops.is_empty() {
         fail BtsError.Invalid { msg: "rolling needs at least one op" }
@@ -317,51 +507,56 @@ pub fn rolling(move t: Table, opts: RollingOptions) -> Table fails { BtsError } 
         t = move sorted
         grouping = move gr
     }
+    let w_ticks: i64 = if timed { parse_every(opts.period, t.col(opts.ts)?.col_type())? } else { 0 }
     let x: Vec<f64> = numeric_as_f64(t.col(opts.col)?)?
     let n: u64 = x.len()
+    let skip: Option<NullBitmap> = if timed { t.col(opts.ts)?.validity.clone() } else { .None }
     let results: Vec<RollResult> = Vec.new()
-    match grouping {
-        .None => {
-            let segs: Vec<u64> = [0, n]
-            for op in opts.ops {
+    if grouping.is_none() && skip.is_none() {
+        // One segment in input order: no gather or scatter.
+        let segs: Vec<u64> = [0, n]
+        for op in opts.ops {
+            if timed {
+                let tv: [i64] = time_values(t.col(opts.ts)?)?.view_of()
+                results.push(rolling_time_segments(tv, x, segs, w_ticks, opts.min_periods, op))
+            } else {
                 results.push(rolling_segments(x, segs, opts.window, opts.min_periods, op))
             }
-        },
-        .Some(gr) => {
-            // Stable counting sort of rows by group: group g owns order[segs[g]..segs[g + 1]].
-            let groups: u64 = gr.index.len()
-            let segs: Vec<u64> = Vec.filled(groups + 1, 0u64)
-            for g in gr.gids {
-                segs[g.to_u64() + 1] += 1
+        }
+    } else {
+        let no_groups: Vec<u32> = []
+        let (order, segs) = match grouping {
+            .Some(gr) => segment_rows(n, gr.gids, gr.index.len(), skip),
+            .None => segment_rows(n, no_groups, 0, skip),
+        }
+        let xs: Vec<f64> = [x[r] for r in order]
+        let tsg: Vec<i64> = if timed {
+            let tv: [i64] = time_values(t.col(opts.ts)?)?.view_of()
+            [tv[r] for r in order]
+        } else {
+            []
+        }
+        let m: u64 = order.len()
+        for op in opts.ops {
+            let r: RollResult = if timed {
+                rolling_time_segments(tsg, xs, segs, w_ticks, opts.min_periods, op)
+            } else {
+                rolling_segments(xs, segs, opts.window, opts.min_periods, op)
             }
-            for g in 0..groups {
-                segs[g + 1] += segs[g]
+            // Scatter back to input row order (rows left out stay null).
+            let vals: Vec<f64> = Vec.filled(n, 0.0)
+            for k in 0..m {
+                vals[order[k]] = r.values[k]
             }
-            let cursor: Vec<u64> = segs.clone()
-            let order: Vec<u64> = Vec.filled(n, 0u64)
-            for i in 0..n {
-                let g: u64 = gr.gids[i].to_u64()
-                order[cursor[g]] = i
-                cursor[g] += 1
-            }
-            let xs: Vec<f64> = [x[r] for r in order]
-            for op in opts.ops {
-                let r: RollResult = rolling_segments(xs, segs, opts.window, opts.min_periods, op)
-                // Scatter back to input row order.
-                let vals: Vec<f64> = Vec.filled(n, 0.0)
-                for k in 0..n {
-                    vals[order[k]] = r.values[k]
+            let valid: Vec<bool> = []
+            if !r.valid.is_empty() || m < n {
+                valid = Vec.filled(n, false)
+                for k in 0..m {
+                    valid[order[k]] = r.valid.is_empty() || r.valid[k]
                 }
-                let valid: Vec<bool> = []
-                if !r.valid.is_empty() {
-                    valid = Vec.filled(n, false)
-                    for k in 0..n {
-                        valid[order[k]] = r.valid[k]
-                    }
-                }
-                results.push(RollResult { values: move vals, valid: move valid })
             }
-        },
+            results.push(RollResult { values: move vals, valid: move valid })
+        }
     }
     let keep: Vec<str> = if opts.keep.is_empty() {
         let k: Vec<str> = Vec.new()
@@ -382,10 +577,16 @@ pub fn rolling(move t: Table, opts: RollingOptions) -> Table fails { BtsError } 
     let out = Table.select(move t, keep)?
     let j: u64 = 0
     for r in move results {
-        let name: str = "${opts.col}_rolling_${opts.ops[j].label()}"
+        let op: RollOp = opts.ops[j]
+        let name: str = "${opts.col}_rolling_${op.label()}"
         let RollResult { values, valid } = move r
         let validity: Option<NullBitmap> = if valid.is_empty() { .None } else { NullBitmap.from_flags(valid) }
-        out.push_column(Column.from_f64(name, move values).with_validity(move validity)?)?
+        let c: Column = if op == .Count {
+            Column.from_i64(name, [v.to_i64() for v in values])
+        } else {
+            Column.from_f64(name, move values)
+        }
+        out.push_column(c.with_validity(move validity)?)?
         j += 1
     }
     out

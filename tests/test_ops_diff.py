@@ -794,6 +794,110 @@ def rolling_case(files, rnd, fmt, by, ctx, *, shuffle=False):
     check_table(header, body, exp, f"{ctx} w={w} mp={mp}", approx=("x_rolling_sum", "x_rolling_mean"), scale=1e4)
 
 
+PERIODS = {"1s": 1_000_000, "250ms": 250_000, "1m": 60_000_000, "7777us": 7777, "3h": 10_800_000_000}
+ROLL_OPS = ["sum", "mean", "min", "max", "count"]
+
+
+def rolling_time_oracles(data, by, w, mp):
+    """Per row (input order): sum, mean, min, max, count over [ts - w, ts] (peers included), null
+    below `mp` valid values and for null times. DuckDB RANGE over TIMESTAMP with an INTERVAL,
+    cross-checked against Polars rolling(closed="both", group_by=keys)."""
+    ks = kl(by)
+    t = arrow_of(data, nan_as_null=True)
+    part = f"PARTITION BY {', '.join(ks)} " if ks else ""
+    cnt = "count(xv) OVER win"
+    q = f"""
+        SELECT rn, CASE WHEN {cnt} >= {mp} THEN sum(xv) OVER win END, CASE WHEN {cnt} >= {mp} THEN avg(xv) OVER win END,
+               CASE WHEN {cnt} >= {mp} THEN min(xv) OVER win END, CASE WHEN {cnt} >= {mp} THEN max(xv) OVER win END,
+               CASE WHEN {cnt} >= {mp} THEN {cnt} END
+        FROM (SELECT *, CAST(x AS DOUBLE) AS xv, make_timestamp(ts) AS tt FROM t WHERE ts IS NOT NULL)
+        WINDOW win AS ({part}ORDER BY tt RANGE BETWEEN INTERVAL '{w} microseconds' PRECEDING AND CURRENT ROW)"""
+    duck = {r[0]: r[1:] for r in sql(q, t=t)}
+    df = (pl.from_arrow(t).filter(pl.col("ts").is_not_null())
+          .with_columns(xf=pl.col("x").cast(pl.Float64), tt=pl.col("ts").cast(pl.Datetime("us"))))
+    df = df.sort(*ks, "tt", maintain_order=True) if ks else df
+    r = df.rolling(index_column="tt", period=f"{w}us", closed="both", group_by=ks or None).agg(
+        pl.col("xf").sum().alias("s"), pl.col("xf").mean().alias("m"), pl.col("xf").min().alias("lo"),
+        pl.col("xf").max().alias("hi"), pl.col("xf").count().alias("c"))
+    assert len(r) == len(df)
+    # Polars emits groups in its own order; peers (same key and time) share one window, so a
+    # result is identified by (keys..., time).
+    by_key = {}
+    for row in r.iter_rows(named=True):
+        by_key[tuple(row[k] for k in ks) + (row["tt"],)] = (row["s"], row["m"], row["lo"], row["hi"], row["c"])
+    for d in df.iter_rows(named=True):
+        rn = d["rn"]
+        row = by_key[tuple(d[k] for k in ks) + (d["tt"],)]
+        c = row[4]
+        want = tuple(None for _ in row) if c < mp or c == 0 else row
+        assert equal_vals(list(duck[rn]), list(want), approx=True), f"duckdb {duck[rn]} != polars {want} (rn {rn})"
+    nulls = (None,) * 5
+    return [duck.get(i, nulls) for i in range(len(data))]
+
+
+def rolling_time_case(files, rnd, fmt, by, ctx, *, shuffle=False):
+    n = rnd.choice(SIZES)
+    int_x = rnd.random() < 0.2
+    data, by = keyed_series(rnd, fmt, by, n, p_null_key=0.05, p_null_ts=rnd.choice([0, 0.05]),
+                            p_null_x=rnd.choice([0, 0.1]), p_nan=rnd.choice([0, 0.1]), int_price=int_x,
+                            p_dup=rnd.choice([0.0, 0.2, 0.5]), max_step=rnd.choice([20_000, 3_000_000, 600_000_000]),
+                            layout=rnd.choice(["interleaved", "grouped"]))
+    if fmt == "csv":
+        csv_safe(data)
+    period = rnd.choice(list(PERIODS))
+    w = PERIODS[period]
+    mp = rnd.choice([1, 1, 2, 4])
+    ops = list(ROLL_OPS)
+    rnd.shuffle(ops)
+    ops = ops[: rnd.randint(1, 5)]
+    src = data
+    if shuffle:
+        perm = list(range(n))
+        rnd.shuffle(perm)
+        src = data.take(perm)
+        data = src.sorted_by_ts() if out_of_order(src, by) else src
+    f, _ = files.write(src, fmt, rnd)
+    args = ["rolling", f, "--col", "x", "--window", period, "--ts", "ts", "--ops", ",".join(ops), "--keep", "tag,x"]
+    args += ["--by", ",".join(kl(by))] if by else []
+    args += ["--min-periods", mp] if mp != 1 or rnd.random() < 0.3 else []
+    if shuffle:
+        if out_of_order(src, by):
+            p = bts(*args, ok=False)
+            assert p.returncode == 1 and "input is not sorted by 'ts'" in p.stderr.decode(), p.stderr.decode()
+        args.append("--sort")
+    header, body = bts_rows(*args)
+    res = rolling_time_oracles(data, by, w, mp)
+    cols = list(zip(*res)) if res else [[]] * 5
+    byop = dict(zip(ROLL_OPS, cols))
+    exp = [("tag", "str", data.v("tag")), ("x", "i64" if int_x else "f64", data.v("x"))]
+    exp += [(f"x_rolling_{op}", "i64" if op == "count" else "f64", list(byop[op])) for op in ops]
+    check_table(header, body, exp, f"{ctx} period={period} mp={mp}", approx=("x_rolling_sum", "x_rolling_mean"), scale=1e4)
+
+
+def test_rolling_time(files, seeds):
+    """Time windows [t - W, t] (--window DUR --ts): no/one/composite keys, duplicate and null
+    times, gaps, null and NaN values, min periods, unsorted input with --sort."""
+    for seed in range(seeds):
+        for fmt in ["parquet", "csv"]:
+            for by in [False, True, "multi"]:
+                rnd = random.Random(f"rolling-time-{seed}-{fmt}-{by}")
+                rolling_time_case(files, rnd, fmt, by, f"rolling time seed={seed} fmt={fmt} by={by}")
+        for by in [False, True, "multi"]:
+            rnd = random.Random(f"rolling-time-unsorted-{seed}-{by}")
+            rolling_time_case(files, rnd, rnd.choice(["parquet", "csv"]), by, f"rolling time --sort seed={seed} by={by}", shuffle=True)
+    # A time window needs a timestamp column; row-window min periods stay bounded.
+    rnd = random.Random("rolling-time-errors")
+    data = gen_series(rnd, 20)
+    data.cols["ti"] = ("i64", list(range(20)))
+    f, _ = files.write(data, "parquet", rnd)
+    for bad in [["--window", "5m"], ["--window", "5m", "--ts", "ti"], ["--window", "-5m", "--ts", "ts"], ["--window", "5q", "--ts", "ts"],
+                ["--window", "0s", "--ts", "ts"], ["--window", "1s", "--ts", "ts", "--min-periods", "0"]]:
+        p = bts("rolling", f, "--col", "x", "--ops", "sum", *bad, ok=False)
+        assert p.returncode == 2, (bad, p.returncode, p.stderr)
+    header, body = bts_rows("rolling", f, "--col", "x", "--ops", "count", "--window", "1h", "--ts", "ts", "--min-periods", "50")
+    assert all(r[-1] is None for r in body), body
+
+
 def test_rolling(files, seeds):
     for seed in range(seeds):
         for fmt in ["parquet", "csv"]:
@@ -1156,7 +1260,7 @@ def test_parquet_output(files, seeds):
 
 
 TESTS = [test_asof, test_asof_options_and_unsorted, test_asof_mixed_units, test_parquet_output, test_bars, test_bars_unsorted, test_rolling,
-         test_rolling_unsorted_and_errors, test_groupby, test_multikey, test_bucket, test_groupby_agg,
+         test_rolling_unsorted_and_errors, test_rolling_time, test_groupby, test_multikey, test_bucket, test_groupby_agg,
          test_cli_help_usage_and_output]
 
 

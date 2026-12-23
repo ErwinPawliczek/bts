@@ -15,7 +15,7 @@ commands:
   asof LEFT RIGHT  backward as-of join (last right row with right.ts <= left.ts)
   bars FILE        time buckets with OHLCV bars
   bucket FILE      time buckets with any aggregates (sum/count/mean/min/max/first/last)
-  rolling FILE     rolling sum/mean/min/max over the last W rows
+  rolling FILE     rolling sum/mean/min/max/count over the last W rows or a time window
   groupby FILE     hash group-by with sum/count/mean/min/max/first/last
 
 Run 'bts COMMAND --help' for a command's options.
@@ -165,24 +165,34 @@ options:
 """
 
 priv const ROLLING_HELP: str = """
-usage: bts rolling FILE --col X --window W --ops sum,mean,min,max [--by KEYS] [--ts TS]
-                [--sort] [--min-periods M] [--keep c1,c2] [--format table|csv|parquet] [-o OUT]
-                [CSV options]
+usage: bts rolling FILE --col X --window W|DUR --ops sum,mean,min,max,count [--by KEYS]
+                [--ts TS] [--sort] [--min-periods M] [--keep c1,c2] [--format table|csv|parquet]
+                [-o OUT] [CSV options]
 
-Rolling aggregates over the current row and the W - 1 rows before it (within the same key with
---by; rows keep their input order). Nulls and NaNs are skipped; a window with fewer than M valid
-values gives null. min/max use the van Herk-Gil-Werman block algorithm (O(N) for any W).
-Output: the kept columns, then X_rolling_<op> (f64) per op.
+Rolling aggregates within each key (with --by; rows keep their input order). Two windows:
+
+  --window 100     ROW window: the current row and the 99 rows before it.
+  --window 5m      TIME window (needs --ts): every row whose time t' satisfies
+                   t - 5m <= t' <= t, BOTH ENDS INCLUSIVE ([t - W, t]; DuckDB 'RANGE BETWEEN
+                   INTERVAL 5 MINUTE PRECEDING AND CURRENT ROW', Polars rolling(closed="both")).
+                   Rows with equal times share one window, which includes tied rows after the
+                   current one. Rows with a null time get null results.
+
+Nulls and NaNs are skipped; a window with fewer than M valid values gives null (count too).
+Row windows use the van Herk-Gil-Werman block algorithm, time windows a two-stack sliding
+window: both O(N) for any window. Output: the kept columns, then X_rolling_<op> per op (f64;
+count is i64).
 
 options:
   --col X          value column (f64 or i64)
-  --window W       window length in rows (>= 1; may exceed the row count)
-  --ops OPS        comma-separated: sum, mean, min, max
+  --window W|DUR   row count (>= 1; may exceed the row count), or a time window 100ms, 1s, 5m,
+                   1h, 1d (units ns us ms s m h d) over a timestamp --ts column
+  --ops OPS        comma-separated: sum, mean, min, max, count
   --by KEYS        key column(s): one name or a comma-separated list (sym,venue) of i64,
                    timestamp, str or bool columns; windows never cross keys
   --ts TS          time column: input must be sorted by it (within each key with --by)
   --sort           sort unsorted input stably by --ts instead of failing
-  --min-periods M  minimum valid values per window (1..W, default 1)
+  --min-periods M  minimum valid values per window (1..W for row windows; default 1)
   --keep L         columns to copy into the output (default: TS, KEYS, X)
   --format FMT     table (default), csv or parquet
   -o PATH          write to PATH: Parquet for *.parquet, else CSV (*.tsv: tabs); '-' is stdout
@@ -388,6 +398,19 @@ priv fn list_opt(a: Args, name: str) -> Vec<str> fails { BtsError } {
         },
         .None => [],
     }
+}
+
+/// Whether `s` is a non-empty run of ASCII digits.
+priv fn is_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for k in 0..s.len() {
+        if s.byte(k) < '0' || s.byte(k) > '9' {
+            return false
+        }
+    }
+    true
 }
 
 priv fn u64_opt(a: Args, name: str, default: u64) -> u64 fails { BtsError } {
@@ -841,16 +864,20 @@ priv fn cmd_bars(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
 priv fn cmd_rolling(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
     let io = input_options(a)?
     let oo = output_options(a)?
-    let window: u64 = u64_opt(a, "--window", 0)?
-    if opt(a, "--window").is_none() {
-        fail BtsError.Usage { msg: "'bts rolling' needs --window (try 'bts rolling --help')" }
-    }
-    if window == 0 {
+    // --window: all digits is a row count; anything else is a time window (needs --ts).
+    let wtext: str = required(a, "--window")?
+    let rows: bool = is_digits(wtext)
+    let window: u64 = if rows { u64_opt(a, "--window", 0)? } else { 0 }
+    if rows && window == 0 {
         fail BtsError.Usage { msg: "--window must be at least 1" }
     }
+    if !rows && opt(a, "--ts").is_none() {
+        fail BtsError.Usage { msg: "--window '$wtext' is a time window; it needs --ts (or give a row count like --window 100)" }
+    }
     let mp: u64 = u64_opt(a, "--min-periods", 1)?
-    if mp == 0 || mp > window {
-        fail BtsError.Usage { msg: "--min-periods must be between 1 and the window ($window), got $mp" }
+    if mp == 0 || (rows && mp > window) {
+        let bound: str = if rows { "between 1 and the window ($window)" } else { "at least 1" }
+        fail BtsError.Usage { msg: "--min-periods must be $bound, got $mp" }
     }
     let opts = RollingOptions {
         col: required(a, "--col")?,
@@ -861,6 +888,7 @@ priv fn cmd_rolling(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsErro
         sort: has_flag(a, "--sort"),
         min_periods: mp,
         keep: list_opt(a, "--keep")?,
+        period: if rows { "" } else { wtext },
     }
     if opts.sort && opts.ts.is_empty() {
         fail BtsError.Usage { msg: "--sort needs --ts (the column to sort by)" }

@@ -76,6 +76,7 @@ priv fn naive_roll(x: [f64], w: u64, mp: u64, op: RollOp, i: u64) -> Option<f64>
         .Mean => s / c.to_f64(),
         .Min => mn,
         .Max => mx,
+        .Count => c.to_f64(),
     })
 }
 
@@ -269,7 +270,7 @@ test "rolling kernels match brute force across windows without missing values" {
     let x = lcg_values(97, 12345, 0)
     let ok: bool = true
     for w in [1u64, 2, 3, 5, 7, 16, 48, 96, 97, 200] {
-        for op in [RollOp.Sum, RollOp.Mean, RollOp.Min, RollOp.Max] {
+        for op in [RollOp.Sum, RollOp.Mean, RollOp.Min, RollOp.Max, RollOp.Count] {
             if !check_roll_matches_naive(x, w, 1, op) {
                 ok = false
             }
@@ -284,7 +285,7 @@ test "rolling kernels match brute force with nans and min periods" {
     for w in [1u64, 2, 4, 9, 30, 100] {
         for mp in [1u64, 2, 3] {
             if mp <= w {
-                for op in [RollOp.Sum, RollOp.Mean, RollOp.Min, RollOp.Max] {
+                for op in [RollOp.Sum, RollOp.Mean, RollOp.Min, RollOp.Max, RollOp.Count] {
                     if !check_roll_matches_naive(x, w, mp, op) {
                         ok = false
                     }

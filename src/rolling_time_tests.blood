@@ -1,0 +1,156 @@
+/// Tests for time-based rolling windows (`[t - W, t]`, peers share a window) and rolling count.
+namespace bts
+
+/// Brute force: rolling `op` of row `i` over every row `j` of `[a, b)` with
+/// `ts[i] - w <= ts[j] <= ts[i]` (NaN skipped); `.None` below `mp` valid values.
+priv fn naive_time_roll(ts: [i64], x: [f64], a: u64, b: u64, w: i64, mp: u64, op: RollOp, i: u64) -> Option<f64> {
+    let c: u64 = 0
+    let s: f64 = 0.0
+    let mn: f64 = std.f64.INFINITY
+    let mx: f64 = std.f64.NEG_INFINITY
+    for j in a..b {
+        if ts[j] > ts[i] || ts[j] < ts[i] - w || x[j].is_nan() {
+            continue
+        }
+        let v: f64 = x[j]
+        c += 1
+        s += v
+        if v < mn {
+            mn = v
+        }
+        if v > mx {
+            mx = v
+        }
+    }
+    if c < mp || c == 0 {
+        return .None
+    }
+    .Some(match op {
+        .Sum => s,
+        .Mean => s / c.to_f64(),
+        .Min => mn,
+        .Max => mx,
+        .Count => c.to_f64(),
+    })
+}
+
+/// Sorted times with duplicates and gaps, three segments.
+priv fn time_series(n: u64, seed: u64) -> Vec<i64> {
+    let s: u64 = seed
+    let out: Vec<i64> = Vec.with_capacity(n)
+    let t: i64 = -50
+    for i in 0..n {
+        s = s ^ (s >> 12)
+        s = s ^ (s << 25)
+        s = s ^ (s >> 27)
+        let r: u64 = s.wrapping_mul(2685821657736338717) >> 40
+        // Restart the clock at each segment start; mostly small steps, some ties, some gaps.
+        if i == 40 || i == 90 {
+            t = -50
+        }
+        let step: i64 = if r % 5 == 0 { 0 } else if r % 11 == 0 { 40 } else { (r % 7).to_i64() }
+        t += step
+        out.push(t)
+    }
+    out
+}
+
+test "time windows match brute force with ties gaps nans and min periods" {
+    let n: u64 = 140
+    let ts = time_series(n, 777)
+    let x = lcg_values(n, 4242, 6)
+    let segs: Vec<u64> = [0, 40, 90, 140]
+    let ok: bool = true
+    for w in [0i64, 1, 3, 10, 25, 1000] {
+        for mp in [1u64, 2, 4] {
+            for op in [RollOp.Sum, RollOp.Mean, RollOp.Min, RollOp.Max, RollOp.Count] {
+                let r = rolling_time_segments(ts, x, segs, w, mp, op)
+                for k in 0u64..3 {
+                    for i in segs[k]..segs[k + 1] {
+                        let want = naive_time_roll(ts, x, segs[k], segs[k + 1], w, mp, op, i)
+                        let valid: bool = r.valid.is_empty() || r.valid[i]
+                        match want {
+                            .None => if valid {
+                                ok = false
+                            },
+                            .Some(v) => if !valid || (r.values[i] - v).abs() > 1e-9 * (1.0 + v.abs()) {
+                                ok = false
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert ok
+}
+
+test "time window is inclusive at both ends and peers share the window" {
+    // The DuckDB RANGE / Polars closed="both" example: period 2 over t = 0 1 1 3 5 5 6.
+    let t = Table.from_columns([
+        Column.from_i64("t", [0, 1, 1, 3, 5, 5, 6]),
+        Column.from_f64("x", [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]),
+    ])?
+    let out = rolling(move t, RollingOptions { col: "x", window: 0, ops: [RollOp.Sum, RollOp.Count, RollOp.Min], ts: "t", period: "2" })?
+    assert out.names() == ["t", "x", "x_rolling_sum", "x_rolling_count", "x_rolling_min"]
+    assert out.col("x_rolling_count")?.col_type() == .Int64
+    assert csv_text(out) == "t,x,x_rolling_sum,x_rolling_count,x_rolling_min\n0,1.0,1.0,1,1.0\n1,2.0,7.0,3,1.0\n1,4.0,7.0,3,1.0\n3,8.0,14.0,3,2.0\n5,16.0,56.0,3,8.0\n5,32.0,56.0,3,8.0\n6,64.0,112.0,3,16.0\n"
+}
+
+test "time windows per composite key with null times nulls and durations" {
+    let t = Table.from_columns([
+        Column.from_timestamps("ts", [0, 500, 1_000, 1_000, 0, 2_600, 3_000], .Ms).with_validity(NullBitmap.from_flags([true, true, true, true, false, true, true]))?,
+        Column.from_strings("k", strings(["a", "b", "a", "b", "a", "a", "b"])),
+        Column.from_i64("v", [1, 1, 1, 2, 1, 1, 1]),
+        f64_col_nulls("x", [1.0, 10.0, 2.0, 20.0, 99.0, 4.0, 0.0], [true, true, true, true, true, true, false])?,
+    ])?
+    let out = rolling(move t, RollingOptions { col: "x", window: 0, ops: [RollOp.Mean, RollOp.Max, RollOp.Count], ts: "ts", by: "k,v", period: "1s" })?
+    assert out.names() == ["ts", "k", "v", "x", "x_rolling_mean", "x_rolling_max", "x_rolling_count"]
+    // Row 4 has a null time: null results. (b,1) rows 1 and 6: 6 is 2.5 s later and null-valued.
+    assert csv_text(out) == "ts,k,v,x,x_rolling_mean,x_rolling_max,x_rolling_count\n1970-01-01T00:00:00.000,a,1,1.0,1.0,1.0,1\n1970-01-01T00:00:00.500,b,1,10.0,10.0,10.0,1\n1970-01-01T00:00:01.000,a,1,2.0,1.5,2.0,2\n1970-01-01T00:00:01.000,b,2,20.0,20.0,20.0,1\n,a,1,99.0,,,\n1970-01-01T00:00:02.600,a,1,4.0,4.0,4.0,1\n1970-01-01T00:00:03.000,b,1,,,,\n"
+}
+
+test "time window sum recovers after infinities leave" {
+    let ts: Vec<i64> = [0, 1, 2, 3, 4, 5]
+    let x: Vec<f64> = [1.0, std.f64.INFINITY, 2.0, std.f64.NEG_INFINITY, 3.0, 4.0]
+    let segs: Vec<u64> = [0, 6]
+    let r = rolling_time_segments(ts, x, segs, 1, 1, .Sum)
+    assert r.values[1] == std.f64.INFINITY
+    assert r.values[2] == std.f64.INFINITY
+    assert r.values[3] == std.f64.NEG_INFINITY
+    assert r.values[4] == std.f64.NEG_INFINITY
+    assert r.values[5] == 7.0
+    // A window holding both infinities is NaN; once they leave, sums are exact again.
+    let ts2: Vec<i64> = [0, 1, 2, 3, 4, 5, 6]
+    let x2: Vec<f64> = [1.0, std.f64.INFINITY, std.f64.NEG_INFINITY, 2.0, 3.0, 4.0, 5.0]
+    let segs2: Vec<u64> = [0, 7]
+    let r2 = rolling_time_segments(ts2, x2, segs2, 2, 1, .Sum)
+    assert r2.values[2].is_nan()
+    assert r2.values[3].is_nan()
+    assert r2.values[4] == std.f64.NEG_INFINITY
+    assert r2.values[5] == 9.0
+    assert r2.values[6] == 12.0
+    let r3 = rolling_time_segments(ts2, x2, segs2, 1, 1, .Max)
+    assert r3.values[6] == 5.0
+}
+
+test "time windows reject bad periods and need a time column" {
+    let t = Table.from_columns([Column.from_i64("t", [1, 2]), Column.from_f64("x", [1.0, 2.0])])?
+    assert (try rolling(t.clone(), RollingOptions { col: "x", window: 0, ops: [RollOp.Sum], period: "5" })).is_err()
+    assert (try rolling(t.clone(), RollingOptions { col: "x", window: 0, ops: [RollOp.Sum], ts: "t", period: "5m" })).is_err()
+    assert (try rolling(t.clone(), RollingOptions { col: "x", window: 0, ops: [RollOp.Sum], ts: "t", period: "0" })).is_err()
+    assert (try rolling(t.clone(), RollingOptions { col: "x", window: 0, ops: [RollOp.Sum], ts: "t", period: "5", min_periods: 0 })).is_err()
+    let out = rolling(t.clone(), RollingOptions { col: "x", window: 0, ops: [RollOp.Sum], ts: "t", period: "5", min_periods: 3 })?
+    assert csv_text(out) == "t,x,x_rolling_sum\n1,1.0,\n2,2.0,\n"
+    let unsorted = Table.from_columns([Column.from_i64("t", [2, 1]), Column.from_f64("x", [1.0, 2.0])])?
+    assert is_unsorted_err(try rolling(unsorted.clone(), RollingOptions { col: "x", window: 0, ops: [RollOp.Sum], ts: "t", period: "5" }), "row 1")
+    let sorted = rolling(move unsorted, RollingOptions { col: "x", window: 0, ops: [RollOp.Sum], ts: "t", period: "5", sort: true })?
+    assert csv_text(sorted) == "t,x,x_rolling_sum\n1,2.0,2.0\n2,1.0,3.0\n"
+}
+
+test "row window count counts valid values" {
+    let t = Table.from_columns([f64_col_nulls("x", [1.0, std.f64.NAN, 3.0, 0.0, 5.0], [true, true, true, false, true])?])?
+    let out = rolling(move t, RollingOptions { col: "x", window: 2, ops: [RollOp.Count] })?
+    assert csv_text(out) == "x,x_rolling_count\n1.0,1\nNaN,1\n3.0,1\n,1\n5.0,1\n"
+    assert parse_roll_ops("count,sum")? == [RollOp.Count, RollOp.Sum]
+}
