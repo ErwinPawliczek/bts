@@ -12,7 +12,7 @@ usage: bts COMMAND [ARGS] [OPTIONS]
 commands:
   info FILE        schema, row count, null counts (Parquet: footer only)
   head FILE        first rows
-  asof LEFT RIGHT  backward as-of join (last right row with right.ts <= left.ts)
+  asof LEFT RIGHT  as-of join: backward (default), forward or nearest, with a tolerance
   bars FILE        time buckets with OHLCV bars
   bucket FILE      time buckets with any aggregates (sum/count/mean/min/max/first/last)
   rolling FILE     rolling sum/mean/min/max/count over the last W rows or a time window
@@ -72,13 +72,20 @@ options:
 """
 
 priv const ASOF_HELP: str = """
-usage: bts asof LEFT RIGHT --on TS [--right-on TS] [--by KEYS] [--left-cols c1,c2]
-                [--right-cols c1,c2] [--sort] [--format table|csv|parquet] [-o OUT] [CSV options]
+usage: bts asof LEFT RIGHT --on TS [--right-on TS] [--by KEYS] [--direction D] [--tolerance T]
+                [--left-cols c1,c2] [--right-cols c1,c2] [--sort] [--format table|csv|parquet]
+                [-o OUT] [CSV options]
 
-Backward as-of join: for every LEFT row, the last RIGHT row whose time is <= the left time
-(within the same key with --by). On duplicate right times the last such row wins. Rows with a
-null time or key, and keys absent from RIGHT, get null right columns. Output: the left columns,
-then the right columns (a name already used gets a '_right' suffix).
+As-of join: for every LEFT row, one RIGHT row (within the same key with --by), by --direction:
+  backward (default)  the last right row whose time is <= the left time; on duplicate right
+                      times the LAST such row wins
+  forward             the first right row whose time is >= the left time; on duplicate right
+                      times the FIRST such row wins
+  nearest             the right row closest in time; on equal distance (t - prev == next - t)
+                      the LATER one (next) wins, and on duplicate right times the LAST row wins
+With --tolerance T, a match farther than T (|right - left| > T) counts as no match. Rows with a
+null time or key, keys absent from RIGHT, and rows without a match get null right columns.
+Output: the left columns, then the right columns (a name already used gets a '_right' suffix).
 
 Both inputs must be sorted by time (with --by: within each key; interleaved keys are fine). An
 unsorted input is an error naming the side and row, unless --sort is given, which sorts that
@@ -89,6 +96,11 @@ options:
   --right-on TS    time column of RIGHT
   --by KEYS        key column(s) on both sides: one name or a comma-separated list
                    (sym,venue) of i64, timestamp, str or bool columns
+  --direction D    backward (default), forward or nearest
+  --tolerance T    largest |right - left| time distance of a match, inclusive: a duration
+                   (500us, 100ms, 5s, 1m; timestamp times) or integer ticks (i64 times, or the
+                   timestamp unit; with mixed units, the finer one). 0 = exact matches only;
+                   negative values are rejected
   --left-cols L    left columns to output, in order (default: all)
   --right-cols R   right columns to output, in order (default: all except KEYS)
   --sort           sort unsorted inputs stably by time instead of failing
@@ -256,7 +268,7 @@ priv fn value_options(cmd: str) -> Vec<str> {
     } else if cmd == "head" {
         ["-n", "--cols", "--format", "-o", "--compression", "--ts", "--ts-unit"]
     } else if cmd == "asof" {
-        ["--on", "--right-on", "--by", "--left-cols", "--right-cols", "--format", "-o", "--compression", "--ts-unit"]
+        ["--on", "--right-on", "--by", "--direction", "--tolerance", "--left-cols", "--right-cols", "--format", "-o", "--compression", "--ts-unit"]
     } else if cmd == "bars" {
         ["--ts", "--every", "--price", "--volume", "--by", "--format", "-o", "--compression", "--ts-unit"]
     } else if cmd == "bucket" {
@@ -809,6 +821,15 @@ priv fn cmd_asof(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
     let by: str = opt(a, "--by") ?? ""
     let left_cols = list_opt(a, "--left-cols")?
     let right_cols = list_opt(a, "--right-cols")?
+    let direction: AsofDirection = match opt(a, "--direction") {
+        .Some(d) => parse_asof_direction(d) ?? {
+            fail BtsError.Usage { msg: "--direction expects backward, forward or nearest, got '$d'" }
+        },
+        .None => .Backward,
+    }
+    if opt(a, "--tolerance") is .Some(tv) && tv.starts_with("-") {
+        fail BtsError.Usage { msg: "--tolerance must not be negative, got '$tv'" }
+    }
     // Load only what the query needs: the listed columns plus time and key.
     let lload: Vec<str> = []
     if !left_cols.is_empty() {
@@ -835,6 +856,8 @@ priv fn cmd_asof(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError }
         left_cols: left_cols,
         right_cols: right_cols,
         sort: has_flag(a, "--sort"),
+        direction: direction,
+        tolerance: opt(a, "--tolerance") ?? "",
     }
     let t = asof_join(move left, move right, opts)?
     emit_table(t, oo, t.num_rows())?

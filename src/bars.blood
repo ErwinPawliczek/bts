@@ -40,6 +40,19 @@ priv fn suffix_ns(suffix: str) -> Option<i64> {
 /// Fails when the width is not positive, overflows, is not a whole number of ticks, or has a
 /// unit while the column is a plain `Int64`.
 pub fn parse_every(s: str, t: ColType) -> i64 fails { BtsError } {
+    parse_duration(s, t, "--every", false)?
+}
+
+/// A duration in ticks of a time column of type `t`, for the option `opt` (named in errors):
+/// `<n><unit>` with unit `ns`, `us`, `ms`, `s`, `m`, `h`, `d`, or a bare integer counting the
+/// column's own ticks. Zero is accepted only with `allow_zero`; negative values never are. Fails
+/// when the value overflows, is not a whole number of ticks, or has a unit while the column is a
+/// plain `Int64`.
+pub fn parse_duration(s: str, t: ColType, opt: str, allow_zero: bool) -> i64 fails { BtsError } {
+    let what: str = if allow_zero { "a non-negative" } else { "a positive" }
+    if s.starts_with("-") {
+        fail BtsError.Usage { msg: "$opt must not be negative, got '$s'" }
+    }
     let k: u64 = 0
     while k < s.len() && s.byte(k) >= '0' && s.byte(k) <= '9' {
         k += 1
@@ -47,29 +60,29 @@ pub fn parse_every(s: str, t: ColType) -> i64 fails { BtsError } {
     let digits: view str = s[..k]
     let suffix: view str = s[k..]
     if k == 0 {
-        fail BtsError.Usage { msg: "--every expects a positive width like 100ms, 1s, 5m, 1h, 1d or an integer, got '$s'" }
+        fail BtsError.Usage { msg: "$opt expects $what width like 100ms, 1s, 5m, 1h, 1d or an integer, got '$s'" }
     }
     let n: i64 = std.num.parse_i64(digits) catch {
-        _ => fail BtsError.Usage { msg: "--every width '$s' is too large" },
+        _ => fail BtsError.Usage { msg: "$opt width '$s' is too large" },
     }
-    if n <= 0 {
-        fail BtsError.Usage { msg: "--every width must be positive, got '$s'" }
+    if n < 0 || (n == 0 && !allow_zero) {
+        fail BtsError.Usage { msg: "$opt width must be positive, got '$s'" }
     }
     if suffix.is_empty() {
         return n
     }
     let unit_ns: i64 = suffix_ns(suffix) ?? {
-        fail BtsError.Usage { msg: "--every unit must be ns, us, ms, s, m, h or d, got '$s'" }
+        fail BtsError.Usage { msg: "$opt unit must be ns, us, ms, s, m, h or d, got '$s'" }
     }
     let tick_ns: i64 = match t {
         .Timestamp { unit } => 1_000_000_000 / unit.per_second(),
-        .Int64 | .Float64 | .Utf8 | .Bool => fail BtsError.Usage { msg: "--every '$s' has a unit but the time column is a plain i64; give the width as an integer in the column's own units" },
+        .Int64 | .Float64 | .Utf8 | .Bool => fail BtsError.Usage { msg: "$opt '$s' has a unit but the time column is a plain i64; give the width as an integer in the column's own units" },
     }
     let total: i64 = std.i64.checked_mul(n, unit_ns) catch {
-        _ => fail BtsError.Usage { msg: "--every width '$s' is too large" },
+        _ => fail BtsError.Usage { msg: "$opt width '$s' is too large" },
     }
     if total % tick_ns != 0 {
-        fail BtsError.Usage { msg: "--every '$s' is not a whole number of the time column's ${t.label()} ticks" }
+        fail BtsError.Usage { msg: "$opt '$s' is not a whole number of the time column's ${t.label()} ticks" }
     }
     total / tick_ns
 }

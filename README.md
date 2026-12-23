@@ -157,6 +157,7 @@ sample, those symbols have no earlier quote.
 bts info FILE [--ts c1,c2] [CSV options]
 bts head FILE [-n N] [--cols c1,c2] [--format table|csv|parquet] [-o OUT] [--ts c1,c2] [CSV options]
 bts asof LEFT RIGHT --on TS [--right-on TS] [--by KEYS] [--left-cols ...] [--right-cols ...] [--sort]
+             [--direction backward|forward|nearest] [--tolerance DUR|TICKS]
 bts bars FILE --ts TS --every DUR --price PX [--volume VOL] [--by KEYS] [--sort]
 bts bucket FILE --ts TS --every DUR --agg OP:COL[,OP:COL...] [--agg ...] [--by KEYS] [--sort]
 bts rolling FILE --col X --window W|DUR --ops sum,mean,min,max,count [--by KEYS] [--ts TS] [--sort]
@@ -194,6 +195,7 @@ usage errors.
 
 ```text
 $ bts asof trades.parquet quotes.parquet --on ts --by sym --right-cols bid,ask
+$ bts asof trades.parquet quotes.parquet --on ts --by sym,venue --direction nearest --tolerance 2ms
 $ bts bars trades.parquet --ts ts --every 5m --price px --volume qty --by sym -o bars.csv
 $ bts rolling trades.parquet --col px --window 100 --ops mean,min,max --by sym --ts ts
 $ bts rolling trades.parquet --col px --window 5m --ops mean,max,count --by sym --ts ts
@@ -230,7 +232,7 @@ as the CLI does:
 | `write_csv`, `write_csv_rows` | CSV output |
 | `write_parquet(t, ParquetWriteOptions)` | Parquet output (`compression`, `row_group_rows`, `created_by`); `parse_parquet_compression` |
 | `Column.to_time_unit`, `unify_time_units`, `finer_unit` | checked timestamp unit conversion |
-| `asof_join(left, right, AsofOptions)` | backward as-of join; kernels `asof_indices`, `asof_indices_by`, `asof_indices_grouped` |
+| `asof_join(left, right, AsofOptions)` | as-of join (`direction: AsofDirection` `.Backward`/`.Forward`/`.Nearest`, `tolerance`); kernels `asof_indices`, `asof_indices_by`, `asof_indices_grouped`, `asof_indices_directed`, `apply_tolerance`; `parse_asof_direction` |
 | `bars(t, BarsOptions)` | OHLCV bars; `parse_every`, `bucket_start` |
 | `rolling(t, RollingOptions)` | rolling windows by rows (`window`) or time (`period`); kernels `rolling_segments(values, segments, w, min_periods, op)` and `rolling_time_segments(times, values, segments, w, min_periods, op)` |
 | `group_by(t, GroupByOptions)` | hash group-by: `ops` of `col` and/or `aggs: Vec<AggSpec>` (`AggOp`, `parse_agg_ops`, `parse_agg_specs`) |
@@ -271,8 +273,10 @@ Ordering and ties (all deterministic):
 - Time order is required (globally, or within each key with `--by`) and always checked in O(N).
   Unsorted input fails with exit 1 naming the rows, unless `--sort` is given, which applies a
   stable sort by time (equal times keep input order, null times last).
-- `asof`: on equal right times the **last** right row (in input order) wins; a right row with the
-  same time as the left row matches (`right.ts <= left.ts`). Output keeps left input order.
+- `asof`: a right row with the same time as the left row always matches. Among equal right times,
+  `backward` and `nearest` take the **last** right row (in input order), `forward` the **first**.
+  `nearest` breaks an equal distance toward the **later** (forward) time. `--tolerance` is
+  inclusive. Output keeps left input order.
 - `bars`, `bucket`: `open`/`close` and `first`/`last` are the first/last valid values in input
   order within the bucket (so among equal times, input order decides). Output is ordered by
   bucket, then key.
@@ -324,12 +328,24 @@ last) before the operation; input that is already in order (per key with `--by`)
 Results are never computed on unsorted data. For `asof --by`, left rows whose key has no match on
 the right cannot affect any result and are not order-checked.
 
-### `asof`: backward as-of join
+### `asof`: as-of join (backward, forward, nearest)
 
-For each left row, the last right row with `right.ts <= left.ts` (and the same key). On duplicate
-right times the **last** row wins (`searchsorted(side='right') - 1`, the Polars `join_asof` rule;
-DuckDB's `ASOF JOIN` may pick another tied row). Null times, null keys, and keys absent on the
-right yield null right columns. Output: the left columns (`--left-cols`, default all) in left
+For each left row, one right row with the same key, chosen by `--direction`:
+
+| `--direction` | match | duplicate right times |
+|---|---|---|
+| `backward` (default) | the latest `right.ts <= left.ts` | **last** row (`searchsorted(side='right') - 1`) |
+| `forward` | the earliest `right.ts >= left.ts` | **first** row (`searchsorted(side='left')`) |
+| `nearest` | the smallest `abs(right.ts - left.ts)`; an equal distance picks the later time | **last** row |
+
+These are the Polars `join_asof(strategy=...)` rules. DuckDB `ASOF JOIN` (`>=` / `<=`) finds the same
+matched time, but its choice among duplicate right rows is not stable. `--tolerance` takes a duration (`500us`,
+`2ms`, `1s`, `5m`; units `ns us ms s m h d`) or a bare integer of ticks (the only form for `i64`
+times), must be ≥ 0 and a whole number of ticks of the compared unit, and turns a match with
+`abs(right.ts - left.ts) > tolerance` into nulls (inclusive: a distance equal to the tolerance
+matches; `0` keeps only exact matches). With mixed timestamp units the distance and tolerance are
+in the finer unit. Without `--direction`/`--tolerance` the join is exactly the previous backward
+join. Null times, null keys, and keys absent on the right yield null right columns. Output: the left columns (`--left-cols`, default all) in left
 order, then the right columns (`--right-cols`, default all except the key); a clashing name gets
 `_right` appended. Kernels, all O(N + M):
 
@@ -338,6 +354,9 @@ order, then the right columns (`--right-cols`, default all except the key); a cl
   key in a dense array indexed by group id;
 - `--by`, sorted only within each key: right rows bucketed per key (stable counting sort) and one
   cursor per key.
+- `forward`/`nearest`: right rows bucketed per key (the same counting sort; a single bucket without
+  `--by`) and per-key cursors for the first `>=` and first `>` row, so each left row sees its
+  backward, forward and last-tied candidates in O(1); tolerance is a final O(N) filter.
 
 ### `bars`: time buckets and OHLCV
 
@@ -675,16 +694,27 @@ bare loop). Blood release builds also retain bounds and overflow checks that the
   timestamp in Parquet) columns with nulls and NaNs, split over repeated `--agg` options, with no,
   one, or composite keys and shuffled input with `--sort`, checked against DuckDB (`FILTER`,
   `arg_min`/`arg_max` by row number for first/last) cross-checked with Polars.
+  `test_asof_direction` runs every `--direction` with tolerances `0`, ticks, `2us`, `1ms`, `1s`
+  (and none) on no, one, and composite keys, using tiny time steps so exact ties, duplicate right
+  times and equal nearest distances are common, plus shuffled input with `--sort` and usage errors
+  (negative, malformed, unit-less tolerance on timestamps, sub-tick tolerance, bad direction). The
+  bisect reference is checked row for row against Polars `join_asof(strategy, tolerance, by)` (cases
+  without null times/keys) and, on the matched right time, against DuckDB (backward and forward
+  `ASOF JOIN`s combined in SQL for nearest and tolerance).
+  `test_asof_direction_units` repeats this across mixed timestamp units.
+- Phase 1B `src/asof_direction_tests.blood` compares the directed kernel (all three
+  directions) with brute force on random grouped data with duplicates and nulls, pins the Polars
+  docs example, and covers a duration tolerance with composite keys and tolerance errors.
 
 ## Layout
 
 ```
 workspace.blood        workspace: the root package `bts` + bench/inmem/blood
 package.blood          package `bts`, entry `bts.main`
-src/main.blood         CLI (info, head, asof, bars, rolling, groupby)
+src/main.blood         CLI (info, head, asof, bars, bucket, rolling, groupby)
 src/keys.blood         KeyIndex / MultiKeyIndex: hash interning of single and composite keys
 src/reorder.blood      order checks, stable radix argsort, Column/Table gathers
-src/asof.blood         backward as-of join
+src/asof.blood         as-of join (backward, forward, nearest; tolerance)
 src/bars.blood         time buckets and OHLCV bars
 src/bucket.blood       time buckets with any aggregates
 src/rolling.blood      rolling windows: rows (van Herk-Gil-Werman) and time (two-stack)

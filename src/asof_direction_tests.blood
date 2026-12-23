@@ -1,0 +1,148 @@
+/// Tests for as-of `direction` (backward, forward, nearest) and `tolerance`.
+namespace bts
+
+/// Brute force: the right row chosen for left time `t` in group `g` (rules of [[AsofDirection]]).
+priv fn naive_asof(rts: [i64], rvalid: [bool], rg: [u32], t: i64, g: u32, dir: AsofDirection) -> i64 {
+    let best: i64 = -1
+    for j in 0..rts.len() {
+        if !rvalid[j] || rg[j] != g {
+            continue
+        }
+        let r: i64 = rts[j]
+        let take: bool = match dir {
+            .Backward => r <= t && (best < 0 || r >= rts[best.to_u64()]),
+            .Forward => r >= t && (best < 0 || r < rts[best.to_u64()]),
+            .Nearest => {
+                if best < 0 {
+                    true
+                } else {
+                    let b: i64 = rts[best.to_u64()]
+                    let d: i64 = if r >= t { r - t } else { t - r }
+                    let db: i64 = if b >= t { b - t } else { t - b }
+                    d < db || (d == db && r >= b)
+                }
+            },
+        }
+        if take {
+            best = j.to_i64()
+        }
+    }
+    best
+}
+
+priv fn pseudo(n: u64, seed: u64, modulo: u64) -> Vec<u64> {
+    let s: u64 = seed
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _i in 0..n {
+        s = s ^ (s >> 12)
+        s = s ^ (s << 25)
+        s = s ^ (s >> 27)
+        out.push((s.wrapping_mul(2685821657736338717) >> 33) % modulo)
+    }
+    out
+}
+
+test "asof directions follow the polars rules on the reference example" {
+    let lts: Vec<i64> = [0, 5, 10, 15, 20, 30]
+    let rts: Vec<i64> = [3, 3, 7, 7, 10, 10, 20, 25, 25]
+    let none: Vec<u32> = []
+    let b = asof_indices_directed(lts, .None, none, rts, .None, none, 1, .Backward)
+    let f = asof_indices_directed(lts, .None, none, rts, .None, none, 1, .Forward)
+    let nr = asof_indices_directed(lts, .None, none, rts, .None, none, 1, .Nearest)
+    assert b == [-1, 1, 5, 5, 6, 8]
+    assert b == asof_indices(lts, .None, rts, .None)
+    assert f == [0, 2, 4, 6, 6, -1]
+    // 5: 3 and 7 are both 2 away -> the later time 7, its last row 3. 15: 10 and 20 tie -> 20.
+    assert nr == [1, 3, 5, 6, 6, 8]
+    apply_tolerance(mut b, lts, rts, 2)
+    apply_tolerance(mut f, lts, rts, 2)
+    apply_tolerance(mut nr, lts, rts, 2)
+    assert b == [-1, 1, 5, -1, 6, -1]
+    assert f == [-1, 2, 4, -1, 6, -1]
+    assert nr == [-1, 3, 5, -1, 6, -1]
+}
+
+test "directed asof kernel matches brute force with keys nulls and duplicates" {
+    let ok: bool = true
+    for seed in [3u64, 17, 99] {
+        let n: u64 = 150
+        let m: u64 = 120
+        let lk = pseudo(n, seed, 4)
+        let rk = pseudo(m, seed + 1, 3)
+        let lnull = pseudo(n, seed + 2, 13)
+        let rnull = pseudo(m, seed + 3, 11)
+        let lstep = pseudo(n, seed + 4, 6)
+        let rstep = pseudo(m, seed + 5, 5)
+        // Times sorted within each key (per-key clocks), some ties, some nulls.
+        let lclock: Vec<i64> = [0, 0, 0, 0]
+        let rclock: Vec<i64> = [0, 0, 0, 0]
+        let lts: Vec<i64> = Vec.new()
+        let rts: Vec<i64> = Vec.new()
+        let lg: Vec<u32> = Vec.new()
+        let rg: Vec<u32> = Vec.new()
+        let lv: Vec<bool> = Vec.new()
+        let rv: Vec<bool> = Vec.new()
+        for i in 0..n {
+            let k: u64 = lk[i]
+            lclock[k] += lstep[i].to_i64()
+            lts.push(lclock[k])
+            lg.push(if k == 3 { NO_GROUP } else { k.to_u32() })
+            lv.push(lnull[i] != 0)
+        }
+        for j in 0..m {
+            let k: u64 = rk[j]
+            rclock[k] += rstep[j].to_i64() * 2
+            rts.push(rclock[k])
+            rg.push(k.to_u32())
+            rv.push(rnull[j] != 0)
+        }
+        for dir in [AsofDirection.Backward, AsofDirection.Forward, AsofDirection.Nearest] {
+            let got = asof_indices_directed(lts, NullBitmap.from_flags(lv), lg, rts, NullBitmap.from_flags(rv), rg, 3, dir)
+            for i in 0..n {
+                let want: i64 = if !lv[i] || lg[i] == NO_GROUP { -1 } else { naive_asof(rts, rv, rg, lts[i], lg[i], dir) }
+                if got[i] != want {
+                    ok = false
+                }
+            }
+        }
+    }
+    assert ok
+}
+
+test "asof join forward and nearest with a duration tolerance and composite keys" {
+    let left = Table.from_columns([
+        Column.from_timestamps("ts", [1_000, 2_000, 3_000, 9_000], .Ms),
+        Column.from_strings("sym", strings(["A", "A", "B", "A"])),
+        Column.from_i64("venue", [1, 1, 1, 2]),
+    ])?
+    let right = Table.from_columns([
+        Column.from_timestamps("ts", [1_500_000, 2_400_000, 2_600_000, 3_000_000, 4_000_000], .Us),
+        Column.from_strings("sym", strings(["A", "A", "A", "B", "A"])),
+        Column.from_i64("venue", [1, 1, 1, 1, 2]),
+        Column.from_f64("px", [1.5, 2.4, 2.6, 3.0, 4.0]),
+    ])?
+    let fwd = asof_join(left.clone(), right.clone(), AsofOptions { on: "ts", by: "sym,venue", direction: .Forward, right_cols: ["px"] })?
+    assert csv_text(fwd) == "ts,sym,venue,px\n1970-01-01T00:00:01.000000,A,1,1.5\n1970-01-01T00:00:02.000000,A,1,2.4\n1970-01-01T00:00:03.000000,B,1,3.0\n1970-01-01T00:00:09.000000,A,2,\n"
+    let near = asof_join(left.clone(), right.clone(), AsofOptions { on: "ts", by: "sym,venue", direction: .Nearest, tolerance: "450ms", right_cols: ["px"] })?
+    // 1 s: nearest 1.5 s is 500 ms away (> 450 ms). 2 s: 1.5 s and 2.4 s -> 2.4 s (400 ms).
+    assert csv_text(near) == "ts,sym,venue,px\n1970-01-01T00:00:01.000000,A,1,\n1970-01-01T00:00:02.000000,A,1,2.4\n1970-01-01T00:00:03.000000,B,1,3.0\n1970-01-01T00:00:09.000000,A,2,\n"
+    let back = asof_join(left.clone(), right.clone(), AsofOptions { on: "ts", by: "sym,venue", tolerance: "0", right_cols: ["px"] })?
+    assert csv_text(back) == "ts,sym,venue,px\n1970-01-01T00:00:01.000000,A,1,\n1970-01-01T00:00:02.000000,A,1,\n1970-01-01T00:00:03.000000,B,1,3.0\n1970-01-01T00:00:09.000000,A,2,\n"
+    let ticks = asof_join(left.clone(), right.clone(), AsofOptions { on: "ts", by: "sym", direction: .Nearest, tolerance: "600000", right_cols: ["px"] })?
+    // Key sym only: at 9 s the nearest A row is 4 s (5 s away), beyond 600000 us.
+    assert csv_text(ticks) == "ts,sym,venue,px\n1970-01-01T00:00:01.000000,A,1,1.5\n1970-01-01T00:00:02.000000,A,1,2.4\n1970-01-01T00:00:03.000000,B,1,3.0\n1970-01-01T00:00:09.000000,A,2,\n"
+}
+
+test "asof tolerance rejects negatives and units on integer times" {
+    let l = Table.from_columns([Column.from_i64("t", [5, 10])])?
+    let r = Table.from_columns([Column.from_i64("t", [4, 20]), Column.from_i64("v", [1, 2])])?
+    assert (try asof_join(l.clone(), r.clone(), AsofOptions { on: "t", tolerance: "-1" })).is_err()
+    assert (try asof_join(l.clone(), r.clone(), AsofOptions { on: "t", tolerance: "5s" })).is_err()
+    assert (try asof_join(l.clone(), r.clone(), AsofOptions { on: "t", tolerance: "x" })).is_err()
+    let out = asof_join(l.clone(), r.clone(), AsofOptions { on: "t", tolerance: "1", direction: .Nearest, right_cols: ["v"] })?
+    assert csv_text(out) == "t,v\n5,1\n10,\n"
+    let fwd = asof_join(l.clone(), r.clone(), AsofOptions { on: "t", direction: .Forward, right_cols: ["v"] })?
+    assert csv_text(fwd) == "t,v\n5,2\n10,2\n"
+    assert parse_asof_direction("nearest") == .Some(.Nearest)
+    assert parse_asof_direction("near").is_none()
+}

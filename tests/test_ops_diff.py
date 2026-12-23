@@ -347,8 +347,11 @@ def sql(query, **tables):
 # asof
 # ------------------------------------------------------------------------------------------------
 
-def asof_ref(left, right, by):
-    """Per left row: index of the last right row (input order) with ts <= left ts and same key."""
+def asof_ref(left, right, by, direction="backward", tol=None):
+    """Per left row: the matching right row (input order) with the same key, or -1.
+    backward: the last right row with ts <= left ts (last of duplicates); forward: the first with
+    ts >= left ts (first of duplicates); nearest: the smallest |distance|, the later time on a
+    tie, the last of duplicates. `tol`: drop matches with |distance| > tol."""
     buckets = {}
     rts, rk = right.v("ts"), key_tuples(right, by)
     for j, t in enumerate(rts):
@@ -365,8 +368,18 @@ def asof_ref(left, right, by):
             out.append(-1)
             continue
         ts_list, rows = buckets[key]
-        p = bisect.bisect_right(ts_list, t)
-        out.append(rows[p - 1] if p > 0 else -1)
+        if direction == "forward":
+            p = bisect.bisect_left(ts_list, t)
+            j = p if p < len(ts_list) else -1
+        else:
+            p = bisect.bisect_right(ts_list, t)
+            j = p - 1
+            if direction == "nearest" and p < len(ts_list):
+                if j < 0 or ts_list[p] - t <= t - ts_list[j]:
+                    j = bisect.bisect_right(ts_list, ts_list[p]) - 1
+        if j >= 0 and tol is not None and abs(ts_list[j] - t) > tol:
+            j = -1
+        out.append(rows[j] if j >= 0 else -1)
     return out
 
 
@@ -411,7 +424,7 @@ def expect_asof(left, right, by, ref):
     return exp
 
 
-def asof_pair(rnd, fmt, by, layout, nl, nr, *, p_dup_left=0.1, p_dup_right=0.4):
+def asof_pair(rnd, fmt, by, layout, nl, nr, *, p_dup_left=0.1, p_dup_right=0.4, **kw):
     """Left and right series for asof (key layouts as `gen_series`/`gen_multi`); `by` False, True
     or "multi". The left side has a key value the right side lacks. Returns (left, right, by)."""
     p = dict(p_null_ts=rnd.choice([0, 0.05]), p_null_key=rnd.choice([0, 0.05]), layout=layout)
@@ -422,14 +435,14 @@ def asof_pair(rnd, fmt, by, layout, nl, nr, *, p_dup_left=0.1, p_dup_right=0.4):
         j = rnd.randrange(len(kinds))
         if len(rpools[j]) > 1:
             rpools[j] = rpools[j][:-1]
-        left, names = gen_multi(rnd, nl, kinds, pools=pools, p_dup=p_dup_left, **p)
-        right, _ = gen_multi(rnd, nr, kinds, pools=rpools, p_dup=p_dup_right, start=BASE_US - 5_000_000, **p)
+        left, names = gen_multi(rnd, nl, kinds, pools=pools, p_dup=p_dup_left, **p, **kw)
+        right, _ = gen_multi(rnd, nr, kinds, pools=rpools, p_dup=p_dup_right, start=BASE_US - 5_000_000, **p, **kw)
         return left, right, names
     kk = rnd.choice(["str", "i64"]) if by else None
     keys = sorted(set(key_pool(rnd, kk, rnd.randint(2, 6))), key=str) if by else None
     rkeys = keys[: max(1, len(keys) - 1)] if by else None  # left has a key the right lacks
-    left = gen_series(rnd, nl, key_kind=kk, keys=keys, p_dup=p_dup_left, **p)
-    right = gen_series(rnd, nr, key_kind=kk, keys=rkeys, p_dup=p_dup_right, start=BASE_US - 5_000_000, **p)
+    left = gen_series(rnd, nl, key_kind=kk, keys=keys, p_dup=p_dup_left, **p, **kw)
+    right = gen_series(rnd, nr, key_kind=kk, keys=rkeys, p_dup=p_dup_right, start=BASE_US - 5_000_000, **p, **kw)
     return left, right, by
 
 
@@ -497,6 +510,154 @@ def test_asof_options_and_unsorted(files, seeds):
         exp = [("ts", "ts", ls.v("ts")), ("k", "str", ls.v("k")), ("tag", "str", ls.v("tag")),
                ("v", "i64", [None if j < 0 else right.v("v")[j] for j in ref])]
         check_table(header, body, exp, f"asof --by --sort seed={seed}")
+
+
+def asof_dir_crosscheck(left, right, by, direction, tol, ref):
+    """Cross-check the reference against Polars join_asof(strategy, tolerance) row for row (no null
+    times or keys), and against DuckDB on the matched right *time* (backward and forward ASOF joins
+    combined in SQL): DuckDB's choice among duplicate right times is not stable (forward usually,
+    but not always, takes the first; backward often the first), so it pins match/no-match and the
+    matched time, and Polars plus the bisect reference pin the row among duplicates."""
+    import warnings
+    ks = kl(by)
+    lts, rts = left.v("ts"), right.v("ts")
+    if len(left) == 0 or len(right) == 0:
+        return
+    if not (any(t is None for t in lts + rts) or any(None in k for k in key_tuples(left, by) + key_tuples(right, by))):
+        lp = pl.DataFrame({"ts": lts, "lrn": list(range(len(left))), **{k: left.v(k) for k in ks}})
+        rp = pl.DataFrame({"ts": rts, "rrn": list(range(len(right))), **{k: right.v(k) for k in ks}})
+        if ks:
+            lp = lp.sort(*ks, "ts", maintain_order=True)
+            rp = rp.sort(*ks, "ts", maintain_order=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            j = lp.join_asof(rp, on="ts", by=ks or None, strategy=direction, tolerance=tol)
+        got = {r["lrn"]: (-1 if r["rrn"] is None else r["rrn"]) for r in j.iter_rows(named=True)}
+        assert [got[i] for i in range(len(left))] == ref, f"reference disagrees with polars join_asof {direction} tol={tol}"
+    eq = "".join(f"l.{k} = {{a}}.{k} AND " for k in ks)
+    keep = f" AND abs(l.ts - {{a}}.ts) <= {tol}" if tol is not None else ""
+    bt = f"(b.rn IS NOT NULL{keep.format(a='b')})"
+    ft = f"(f.rn IS NOT NULL{keep.format(a='f')})"
+    if direction == "backward":
+        pick = f"CASE WHEN {bt} THEN b.ts END"
+    elif direction == "forward":
+        pick = f"CASE WHEN {ft} THEN f.ts END"
+    else:
+        pick = (f"CASE WHEN f.rn IS NOT NULL AND (b.rn IS NULL OR f.ts - l.ts <= l.ts - b.ts) "
+                f"THEN (CASE WHEN {ft} THEN f.ts END) ELSE (CASE WHEN {bt} THEN b.ts END) END")
+    q = (f"SELECT l.rn, {pick} FROM l ASOF LEFT JOIN r b ON {eq.format(a='b')}l.ts >= b.ts "
+         f"ASOF LEFT JOIN r f ON {eq.format(a='f')}l.ts <= f.ts ORDER BY l.rn")
+    rows = sql(q, l=arrow_of(left), r=arrow_of(right))
+    want = [None if j < 0 else rts[j] for j in ref]
+    assert [t for _, t in rows] == want, f"reference disagrees with duckdb on matched times ({direction}, tol={tol})"
+
+
+TOLERANCES = {None: None, "0": 0, "3": 3, "2us": 2, "1ms": 1_000, "1s": 1_000_000}
+
+
+def asof_dir_case(files, rnd, fmt, by, direction, ctx, *, shuffle=False):
+    nl, nr = rnd.choice(SIZES), rnd.choice(SIZES)
+    # Small steps make exact ties (equal times) and equal distances (t - prev == next - t) common.
+    left, right, by = asof_pair(rnd, fmt, by, rnd.choice(["interleaved", "grouped"]), nl, nr, p_dup_left=0.2,
+                                p_dup_right=rnd.choice([0.0, 0.4]), max_step=rnd.choice([2, 4, 3_000_000]))
+    right.cols["v"] = ("i64", list(range(nr)))
+    if fmt == "csv":
+        csv_safe(left)
+        csv_safe(right)
+    tol_text = rnd.choice(list(TOLERANCES))
+    tol = TOLERANCES[tol_text]
+    src = right
+    if shuffle:
+        perm = list(range(nr))
+        rnd.shuffle(perm)
+        src = right.take(perm)
+        right = src.sorted_by_ts() if out_of_order(src, by) else src
+        right.cols["v"] = src.cols["v"] if right is src else right.cols["v"]
+    ref = asof_ref(left, right, by, direction, tol)
+    asof_dir_crosscheck(left, right, by, direction, tol, ref)
+    lf, _ = files.write(left, fmt, rnd)
+    rf, _ = files.write(src, fmt, rnd)
+    args = ["asof", lf, rf, "--on", "ts", "--right-cols", "v,ts"] + (["--by", ",".join(kl(by))] if by else [])
+    if direction != "backward" or rnd.random() < 0.5:
+        args += ["--direction", direction]
+    if tol_text is not None:
+        args += ["--tolerance", tol_text]
+    if shuffle:
+        args.append("--sort")
+    header, body = bts_rows(*args)
+    exp = [(name, kind, vals) for name, (kind, vals) in left.cols.items()]
+    exp += [("v", "i64", [None if j < 0 else right.v("v")[j] for j in ref]),
+            ("ts_right", "ts", [None if j < 0 else right.v("ts")[j] for j in ref])]
+    check_table(header, body, exp, f"{ctx} tol={tol_text}")
+
+
+def test_asof_direction(files, seeds):
+    """asof --direction backward|forward|nearest and --tolerance: exact ties and equal distances,
+    duplicate right times, out-of-tolerance nulls, null times/keys, no/one/composite keys."""
+    for seed in range(seeds):
+        for fmt in ["parquet", "csv"]:
+            for by in [False, True, "multi"]:
+                for direction in ["backward", "forward", "nearest"]:
+                    rnd = random.Random(f"asof-dir-{seed}-{fmt}-{by}-{direction}")
+                    asof_dir_case(files, rnd, fmt, by, direction, f"asof {direction} seed={seed} fmt={fmt} by={by}")
+        rnd = random.Random(f"asof-dir-sort-{seed}")
+        for direction in ["forward", "nearest"]:
+            asof_dir_case(files, rnd, "parquet", rnd.choice([False, True]), direction, f"asof {direction} --sort seed={seed}", shuffle=True)
+    # Usage errors.
+    rnd = random.Random("asof-dir-errors")
+    data = gen_series(rnd, 30)
+    data.cols["ti"] = ("i64", list(range(30)))
+    f, _ = files.write(data, "parquet", rnd)
+    for bad in [["--on", "ts", "--direction", "sideways"], ["--on", "ts", "--tolerance", "-5s"], ["--on", "ts", "--tolerance", "5x"],
+                ["--on", "ti", "--tolerance", "5s"], ["--on", "ts", "--tolerance", "1ns"]]:
+        p = bts("asof", f, f, *bad, ok=False)
+        assert p.returncode == 2, (bad, p.returncode, p.stderr)
+        assert p.stderr.startswith(b"bts: "), p.stderr
+
+
+def test_asof_direction_units(files, seeds):
+    """--direction/--tolerance between timestamp columns of different units (compared and
+    tolerated in the finer unit)."""
+    units = list(UNIT_PER_SEC)
+    tols = {"0": 0, "2s": 2, "1m": 60, "7": None}
+    for seed in range(seeds):
+        for direction in ["backward", "forward", "nearest"]:
+            rnd = random.Random(f"asof-dir-units-{seed}-{direction}")
+            lu, ru = rnd.sample(units, 2)
+            fine = lu if UNIT_PER_SEC[lu] >= UNIT_PER_SEC[ru] else ru
+            by = rnd.random() < 0.5
+            left = unit_series(rnd, rnd.choice(SIZES[1:]), lu, by, 0.1)
+            right = unit_series(rnd, rnd.choice(SIZES[1:]), ru, by, 0.3)
+            right.cols["v"] = ("i64", list(range(len(right))))
+            tol_text = rnd.choice(list(tols))
+            tol = 7 if tols[tol_text] is None else tols[tol_text] * UNIT_PER_SEC[fine]
+
+            def scaled(d, unit):
+                f = UNIT_PER_SEC[fine] // UNIT_PER_SEC[unit]
+                cols = dict(d.cols)
+                cols["ts"] = ("ts", [None if t is None else t * f for t in d.v("ts")])
+                return Data(cols)
+            ls, rs = scaled(left, lu), scaled(right, ru)
+            ref = asof_ref(ls, rs, by, direction, tol)
+            asof_dir_crosscheck(ls, rs, by, direction, tol, ref)
+            paths = []
+            for d, unit in ((left, lu), (right, ru)):
+                files.n += 1
+                path = files.tmp / f"du{files.n}.parquet"
+                arrays = {"ts": pa.array(d.v("ts"), pa.timestamp(unit))}
+                if by:
+                    arrays["k"] = pa.array(d.v("k"), pa.string())
+                if "v" in d.cols:
+                    arrays["v"] = pa.array(d.v("v"), pa.int64())
+                pq.write_table(pa.table(arrays), path)
+                paths.append(path)
+            header, body = bts_rows("asof", *paths, "--on", "ts", "--direction", direction, "--tolerance", tol_text,
+                                    "--right-cols", "v", *(["--by", "k"] if by else []))
+            ctx = f"asof units {direction} seed={seed} {lu}->{ru} by={by} tol={tol_text}"
+            STATS["cases"] += 1
+            want_v = [None if j < 0 else rs.v("v")[j] for j in ref]
+            assert [r[-1] for r in body] == [None if v is None else str(v) for v in want_v], ctx
+            STATS["cells"] += len(body)
 
 
 UNIT_PER_SEC = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
@@ -1259,7 +1420,7 @@ def test_parquet_output(files, seeds):
                             assert got == want, f"{ctx}: {name}[{i}] {got!r} != {want!r}"
 
 
-TESTS = [test_asof, test_asof_options_and_unsorted, test_asof_mixed_units, test_parquet_output, test_bars, test_bars_unsorted, test_rolling,
+TESTS = [test_asof, test_asof_options_and_unsorted, test_asof_mixed_units, test_asof_direction, test_asof_direction_units, test_parquet_output, test_bars, test_bars_unsorted, test_rolling,
          test_rolling_unsorted_and_errors, test_rolling_time, test_groupby, test_multikey, test_bucket, test_groupby_agg,
          test_cli_help_usage_and_output]
 

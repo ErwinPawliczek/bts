@@ -1,13 +1,22 @@
-/// Backward as-of join: for each left row, the last right row whose timestamp is `<=` the left
-/// timestamp (optionally within the same key). On duplicate right timestamps the LAST such row
-/// wins (`searchsorted(side='right') - 1`). Null timestamps and null keys never match.
+/// As-of join: for each left row, one right row (optionally within the same key) chosen by
+/// [[AsofDirection]]:
+/// - backward (default): the last right row whose time is `<=` the left time; on duplicate right
+///   times the LAST such row wins (`searchsorted(side='right') - 1`, Polars `join_asof`);
+/// - forward: the first right row whose time is `>=` the left time; on duplicates the FIRST wins
+///   (Polars and DuckDB agree);
+/// - nearest: the smallest `|right - left|`; on equal distance the LATER time wins, and among
+///   duplicates of the chosen time the LAST row wins (Polars `strategy="nearest"`).
+/// An optional tolerance drops matches with `|right - left| > tolerance` (inclusive bound). Null
+/// timestamps and null keys never match.
 ///
 /// Kernels (all O(N + M) on sorted input):
-/// - [[asof_indices]]: two-pointer merge.
+/// - [[asof_indices]]: two-pointer merge (backward, no key).
 /// - [[asof_indices_by]]: one global merge in timestamp order, remembering the last right row
-///   per key (inputs sorted by timestamp globally, keys interleaved).
-/// - [[asof_indices_grouped]]: right rows bucketed per key plus one cursor per key (inputs
-///   sorted by timestamp within each key, e.g. grouped by key).
+///   per key (backward; inputs sorted by timestamp globally, keys interleaved).
+/// - [[asof_indices_grouped]]: right rows bucketed per key plus one cursor per key (backward;
+///   inputs sorted by timestamp within each key, e.g. grouped by key).
+/// - [[asof_indices_directed]]: the bucketed kernel with `>=`/`>` cursors for every direction
+///   (used for forward and nearest), then [[apply_tolerance]].
 namespace bts
 
 /// What [[asof_join]] joins on and returns.
@@ -27,6 +36,151 @@ pub struct AsofOptions {
     pub sort: bool = false
     /// Appended to a right column name that collides with an output column.
     pub suffix: str = "_right"
+    /// Which right row matches (see [[AsofDirection]]).
+    pub direction: AsofDirection = .Backward
+    /// Largest allowed `|left.ts - right.ts|` of a match (inclusive): a duration (`5s`, `100ms`,
+    /// `500us`; timestamp times only) or integer ticks of the (unified) time unit. `"0"` allows
+    /// exact matches only; empty means no limit. A match farther away gives nulls.
+    pub tolerance: str = ""
+}
+
+/// Which right row an as-of join picks for a left time `t`.
+@derive(Copy, Eq, Show)
+pub enum AsofDirection {
+    /// The last right row with `right.ts <= t`; on duplicate right times the LAST row wins.
+    Backward,
+    /// The first right row with `right.ts >= t`; on duplicate right times the FIRST row wins.
+    Forward,
+    /// The right row with the smallest `|right.ts - t|`. On equal distance the later time wins
+    /// (`t - prev == next - t` picks `next`), and among duplicate right times the LAST row wins.
+    Nearest,
+}
+
+/// Parse `backward`, `forward`, or `nearest`.
+pub fn parse_asof_direction(s: str) -> Option<AsofDirection> {
+    if s == "backward" { .Some(.Backward) }
+    else if s == "forward" { .Some(.Forward) }
+    else if s == "nearest" { .Some(.Nearest) }
+    else { .None }
+}
+
+/// `|a - b|` as an unsigned distance (exact for every pair of `i64`s).
+@inline
+priv fn time_distance(a: i64, b: i64) -> u64 {
+    if a >= b { a.to_u64().wrapping_sub(b.to_u64()) } else { b.to_u64().wrapping_sub(a.to_u64()) }
+}
+
+/// As-of match in any [[AsofDirection]]. Right rows with a non-null time are bucketed per group
+/// (stable counting sort; `rg` empty means one group) and each group keeps two monotone cursors
+/// (first time `>= t`, first time `> t`), so the whole join is O(N + M). Needs non-null times
+/// non-decreasing within each group on each side. `lg`/`rg` are group ids (`NO_GROUP` never
+/// matches; both empty for no keys). Returns, per left row, the matching right row or `-1`.
+pub fn asof_indices_directed(lts: [i64], lvalid: Option<NullBitmap>, lg: [u32], rts: [i64], rvalid: Option<NullBitmap>, rg: [u32], groups: u64, direction: AsofDirection) -> Vec<i64> {
+    let n: u64 = lts.len()
+    let m: u64 = rts.len()
+    let keyed: bool = rg.len() > 0 || lg.len() > 0
+    let ng: u64 = if keyed { groups } else { 1 }
+    let has_lnull: bool = lvalid.is_some()
+    let has_rnull: bool = rvalid.is_some()
+    // Bucket boundaries: group g's right rows are rrows[start[g]..start[g + 1]].
+    let start: Vec<u64> = Vec.filled(ng + 1, 0u64)
+    for j in 0..m {
+        let g: u32 = if keyed { rg[j] } else { 0u32 }
+        if g == NO_GROUP {
+            continue
+        }
+        if has_rnull && rvalid is .Some(rb) && rb.is_null(j) {
+            continue
+        }
+        start[g.to_u64() + 1] += 1
+    }
+    for g in 0..ng {
+        start[g + 1] += start[g]
+    }
+    let total: u64 = start[ng]
+    let fill: Vec<u64> = start.clone()
+    let rrows: Vec<u64> = Vec.filled(total, 0u64)
+    let rvals: Vec<i64> = Vec.filled(total, 0i64)
+    for j in 0..m {
+        let g: u32 = if keyed { rg[j] } else { 0u32 }
+        if g == NO_GROUP {
+            continue
+        }
+        if has_rnull && rvalid is .Some(rb) && rb.is_null(j) {
+            continue
+        }
+        let p: u64 = fill[g.to_u64()]
+        rrows[p] = j
+        rvals[p] = rts[j]
+        fill[g.to_u64()] = p + 1
+    }
+    // last_tie[p]: the last position of p's run of equal times within its group.
+    let last_tie: Vec<u64> = Vec.filled(total, 0u64)
+    if direction == .Nearest {
+        for g in 0..ng {
+            let a: u64 = start[g]
+            let p: u64 = start[g + 1]
+            while p > a {
+                p -= 1
+                last_tie[p] = if p + 1 < start[g + 1] && rvals[p + 1] == rvals[p] { last_tie[p + 1] } else { p }
+            }
+        }
+    }
+    // ge[g]: first position with time >= t; gt[g]: first position with time > t.
+    let ge: Vec<u64> = start.clone()
+    let gt: Vec<u64> = start.clone()
+    let out: Vec<i64> = Vec.filled(n, -1i64)
+    for i in 0..n {
+        let g: u32 = if keyed { lg[i] } else { 0u32 }
+        if g == NO_GROUP {
+            continue
+        }
+        if has_lnull && lvalid is .Some(lb) && lb.is_null(i) {
+            continue
+        }
+        let gi: u64 = g.to_u64()
+        let t: i64 = lts[i]
+        let a: u64 = start[gi]
+        let end: u64 = start[gi + 1]
+        match direction {
+            .Forward => {
+                let q: u64 = ge[gi]
+                while q < end && rvals[q] < t {
+                    q += 1
+                }
+                ge[gi] = q
+                if q < end {
+                    out[i] = rrows[q].to_i64()
+                }
+            },
+            .Backward | .Nearest => {
+                let p: u64 = gt[gi]
+                while p < end && rvals[p] <= t {
+                    p += 1
+                }
+                gt[gi] = p
+                // Backward candidate p - 1 (the last row of its tie run); forward candidate p.
+                let has_b: bool = p > a
+                let has_f: bool = direction == .Nearest && p < end
+                if has_f && (!has_b || time_distance(rvals[p], t) <= time_distance(t, rvals[p - 1])) {
+                    out[i] = rrows[last_tie[p]].to_i64()
+                } else if has_b {
+                    out[i] = rrows[p - 1].to_i64()
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Drop matches farther than `tol` ticks: `idx[i] = -1` where `|lts[i] - rts[idx[i]]| > tol`.
+pub fn apply_tolerance(mut idx: Vec<i64>, lts: [i64], rts: [i64], tol: u64) {
+    for i in 0..idx.len() {
+        let j: i64 = idx[i]
+        if j >= 0 && time_distance(lts[i], rts[j.to_u64()]) > tol {
+            idx[i] = -1
+        }
+    }
 }
 
 /// Right non-null rows compacted: their timestamps and original row numbers.
@@ -229,7 +383,7 @@ priv fn unsorted_row_in_groups(t: Table, ts: str, gids: [u32], groups: u64) -> O
     first_unsorted_in_groups(time_values(c)?.view_of(), c.validity, gids, groups)
 }
 
-/// Backward as-of join of `left` and `right` (see [[AsofOptions]]). Output: the selected left
+/// As-of join of `left` and `right` (see [[AsofOptions]]). Output: the selected left
 /// columns (one row per left row, in left order — sorted order when `sort` reordered it), then
 /// the selected right columns of each row's match (null when there is none).
 ///
@@ -245,6 +399,12 @@ pub fn asof_join(move left: Table, move right: Table, opts: AsofOptions) -> Tabl
         unify_time_units(mut left, kn, "left", mut right, kn, "right")?
     }
     check_time_types(left.col(opts.on)?, right.col(right_on)?)?
+    // Tolerance in ticks of the (unified) time unit.
+    let tol: Option<u64> = if opts.tolerance.is_empty() {
+        .None
+    } else {
+        .Some(parse_duration(opts.tolerance, left.col(opts.on)?.col_type(), "--tolerance", true)?.to_u64())
+    }
     let no_groups: Vec<u32> = []
     let idx: Vec<i64> = if keys.is_empty() {
         if unsorted_row(left, opts.on)? is .Some(row) {
@@ -261,7 +421,11 @@ pub fn asof_join(move left: Table, move right: Table, opts: AsofOptions) -> Tabl
         }
         let lc = left.col(opts.on)?
         let rc = right.col(right_on)?
-        asof_indices(time_values(lc)?.view_of(), lc.validity, time_values(rc)?.view_of(), rc.validity)
+        let no_keys: Vec<u32> = []
+        match opts.direction {
+            .Backward => asof_indices(time_values(lc)?.view_of(), lc.validity, time_values(rc)?.view_of(), rc.validity),
+            .Forward | .Nearest => asof_indices_directed(time_values(lc)?.view_of(), lc.validity, no_keys, time_values(rc)?.view_of(), rc.validity, no_keys, 1, opts.direction),
+        }
     } else {
         let rg = MultiKeyIndex.build(right, keys, false)?
         let groups: u64 = rg.index.len()
@@ -288,11 +452,18 @@ pub fn asof_join(move left: Table, move right: Table, opts: AsofOptions) -> Tabl
         let rc = right.col(right_on)?
         let lts: [i64] = time_values(lc)?.view_of()
         let rts: [i64] = time_values(rc)?.view_of()
-        if first_unsorted(lts, lc.validity).is_none() && first_unsorted(rts, rc.validity).is_none() {
+        if opts.direction != .Backward {
+            asof_indices_directed(lts, lc.validity, lg, rts, rc.validity, rg.gids, groups, opts.direction)
+        } else if first_unsorted(lts, lc.validity).is_none() && first_unsorted(rts, rc.validity).is_none() {
             asof_indices_by(lts, lc.validity, lg, rts, rc.validity, rg.gids, groups)
         } else {
             asof_indices_grouped(lts, lc.validity, lg, rts, rc.validity, rg.gids, groups)
         }
+    }
+    if tol is .Some(tl) {
+        let lts: [i64] = time_values(left.col(opts.on)?)?.view_of()
+        let rts: [i64] = time_values(right.col(right_on)?)?.view_of()
+        apply_tolerance(mut idx, lts, rts, tl)
     }
     let lnames: Vec<str> = if opts.left_cols.is_empty() { left.names() } else { opts.left_cols.clone() }
     let rnames: Vec<str> = if opts.right_cols.is_empty() {

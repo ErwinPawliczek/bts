@@ -507,7 +507,7 @@ pub fn rolling(move t: Table, opts: RollingOptions) -> Table fails { BtsError } 
         t = move sorted
         grouping = move gr
     }
-    let w_ticks: i64 = if timed { parse_every(opts.period, t.col(opts.ts)?.col_type())? } else { 0 }
+    let w_ticks: i64 = if timed { parse_duration(opts.period, t.col(opts.ts)?.col_type(), "--window", false)? } else { 0 }
     let x: Vec<f64> = numeric_as_f64(t.col(opts.col)?)?
     let n: u64 = x.len()
     let skip: Option<NullBitmap> = if timed { t.col(opts.ts)?.validity.clone() } else { .None }
