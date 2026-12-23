@@ -1,0 +1,17 @@
+.toolchain/
+.venv/
+.ref/
+.claude/
+.claude-logs/
+.blood/
+bench/data/
+bench/tmp/
+bench/bin/
+data/
+*.o
+*.a
+*.so
+bts
+tsbench
+__pycache__/
+*.pyc
