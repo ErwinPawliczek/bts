@@ -1,0 +1,107 @@
+/// Tests for the Parquet writing primitives: Snappy compressor (checked against the vendored
+/// decompressor), Thrift compact encoder (checked against the metadata decoder).
+namespace bts.pq
+
+/// Deterministic pseudo-random bytes (xorshift64*); `alphabet` > 0 limits the byte range.
+priv fn noise(n: u64, seed: u64, alphabet: u64) -> Vec<u8> {
+    let s: u64 = seed
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        s = s ^ (s >> 12)
+        s = s ^ (s << 25)
+        s = s ^ (s >> 27)
+        let r: u64 = s.wrapping_mul(2685821657736338717) >> 56
+        out.push((if alphabet > 0 { r % alphabet } else { r }).to_u8())
+    }
+    out
+}
+
+priv fn snappy_roundtrip(src: [u8]) -> u64 {
+    let comp = std.bytes.Bytes.new()
+    let table: Vec<u16> = Vec.new()
+    snappy_compress(src, mut comp, mut table)
+    let back: Vec<u8> = Vec.new()
+    let n: u64 = snappy_decompress_into(comp.view_of(), src.len(), src.len(), true, mut back) catch {
+        _ => {
+            assert false
+            0
+        },
+    }
+    assert n == src.len()
+    assert back.len() == src.len()
+    assert std.slice.eq(back, src)
+    comp.len()
+}
+
+test "snappy compressor round trips through the decoder" {
+    let empty: Vec<u8> = []
+    assert snappy_roundtrip(empty) == 1
+    for n in [1u64, 3, 15, 16, 17, 63, 64, 65, 4096, 65535, 65536, 65537, 131073, 300000] {
+        let _ = snappy_roundtrip(noise(n, n + 1, 0))
+        let _ = snappy_roundtrip(noise(n, n + 7, 3))
+    }
+    // Long runs (copies longer than 64 bytes) and repeated text compress well.
+    let zeros: Vec<u8> = Vec.filled(1_000_000, 0u8)
+    assert snappy_roundtrip(zeros) < 60_000
+    let text: Vec<u8> = []
+    for i in 0u64..20000 {
+        text.push_bytes("row,")
+        text.push_bytes(if i % 3 == 0 { "AAPL" } else { "MSFT" })
+        text.push_bytes(",123.45\n")
+    }
+    assert snappy_roundtrip(text) * 5 < text.len()
+    // Literal lengths that need 1, 2 and 3 extra length bytes.
+    let lit = noise(70000, 99, 0)
+    let _ = snappy_roundtrip(lit)
+}
+
+test "thrift writer page header parses back" {
+    let w = ThriftWriter.new()
+    w.i32_field(1, 0)
+    w.i32_field(2, 1234567)
+    w.i32_field(3, 89)
+    w.struct_begin(5)
+    w.i32_field(1, 4000)
+    w.i32_field(2, 0)
+    w.i32_field(3, 3)
+    w.i32_field(4, 3)
+    w.struct_end()
+    w.stop()
+    // The parser checks that the 89-byte page body follows the header.
+    let hl: u64 = w.buf.len()
+    for _ in 0u64..89 {
+        w.buf.push_byte(0u8)
+    }
+    let (hdr, off) = parse_page_header(w.buf.view_of(), 0) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert off == hl
+    assert hdr.page_type == .DataPage
+    assert hdr.uncompressed_page_size == 1234567
+    assert hdr.compressed_page_size == 89
+    if hdr.data_v1 is .Some(d) {
+        assert d.num_values == 4000
+        assert d.encoding == .Plain
+        assert d.def_level_encoding == .Rle
+    } else {
+        assert false
+    }
+    // Long-form field ids (a jump of more than 15) and negative values.
+    let z = ThriftWriter.new()
+    z.i64_field(20, -5)
+    z.i32_field(3, -70000)
+    z.stop()
+    let cur = ThriftCursor.new(0, z.buf.len())
+    let last: i16 = 0
+    let f1 = thrift_read_field_header(z.buf.view_of(), mut cur, mut last)?
+    assert f1.field_id == 20
+    let v1: i64 = thrift_read_i64(z.buf.view_of(), mut cur)?
+    assert v1 == -5
+    let f2 = thrift_read_field_header(z.buf.view_of(), mut cur, mut last)?
+    assert f2.field_id == 3
+    let v2: i32 = thrift_read_i32(z.buf.view_of(), mut cur)?
+    assert v2 == -70000
+}

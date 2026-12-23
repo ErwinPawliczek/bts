@@ -609,6 +609,164 @@ def csv_bool_columns(ctx):
     assert bts_csv(mid, "-n", 1000) == first
 
 
+# --- Parquet writing ----------------------------------------------------------------------------
+
+def written_expectation(src, names=None):
+    """{name: (arrow type, values)} that bts must write for the columns of Parquet file `src`."""
+    want = {}
+    for name, (kind, vals) in expected_columns(src, names).items():
+        if kind == "timestamp[s]":
+            want[name] = (pa.timestamp("ms"), [None if v is None else v * 1000 for v in vals])
+        elif kind.startswith("timestamp["):
+            want[name] = (pa.timestamp(kind[len("timestamp["):-1]), vals)
+        else:
+            want[name] = ({"i64": pa.int64(), "f64": pa.float64(), "str": pa.string(), "bool": pa.bool_()}[kind], vals)
+    return want
+
+
+def read_back(path):
+    """{reader: arrow table} for pyarrow, Polars and DuckDB."""
+    con = duckdb.connect()
+    dd = con.sql(f"SELECT * FROM read_parquet('{path}')").arrow().read_all()
+    con.close()
+    return {"pyarrow": pq.read_table(path), "polars": pl.read_parquet(path).to_arrow(), "duckdb": dd}
+
+
+def check_written(path, want, label):
+    """Every reader sees exactly the expected column names, types, values and nulls."""
+    for reader, tbl in read_back(path).items():
+        ctx = f"{label} via {reader}"
+        assert tbl.column_names == list(want), f"{ctx}: columns {tbl.column_names} != {list(want)}"
+        for name, (typ, vals) in want.items():
+            col = tbl.column(name)
+            got_type = col.type
+            if pa.types.is_large_string(got_type) or pa.types.is_string_view(got_type):
+                col, got_type = col.cast(pa.string()), pa.string()
+            if reader == "duckdb" and typ == pa.timestamp("ms") and got_type == pa.timestamp("us"):
+                # DuckDB reads every TIMESTAMP(MILLIS) column (pyarrow's too) as its microsecond
+                # TIMESTAMP; casting back to ms is exact (it fails on any sub-ms remainder).
+                col, got_type = col.cast(pa.timestamp("ms")), typ
+            assert got_type == typ, f"{ctx}: column {name} type {got_type} != {typ}"
+            got = col.cast(pa.int64()).to_pylist() if pa.types.is_timestamp(typ) else col.to_pylist()
+            assert len(got) == len(vals), f"{ctx}: {name} has {len(got)} rows, want {len(vals)}"
+            for i, (g, w) in enumerate(zip(got, vals)):
+                if w is None or g is None:
+                    assert g is None and w is None, f"{ctx}: {name}[{i}] {g!r} != {w!r}"
+                elif typ == pa.float64():
+                    assert same_float(g, w), f"{ctx}: {name}[{i}] {g!r} != {w!r}"
+                else:
+                    assert g == w, f"{ctx}: {name}[{i}] {g!r} != {w!r}"
+
+
+@test
+def parquet_write_all_types_exact_in_three_readers(ctx):
+    """bts -o x.parquet output is read identically by pyarrow, Polars and DuckDB (every type and
+    timestamp unit, nulls, NaN/inf/-0.0, extreme ints, tricky strings, an all-null column)."""
+    d = ctx.tmp / "pqw"
+    d.mkdir()
+    types_src = d / "types_src.parquet"
+    pq.write_table(make_types_table(3000), types_src)
+    for src_name, src in (("main", ctx.parquet["pa_default"]), ("types", types_src)):
+        want = written_expectation(src)
+        n = len(next(iter(want.values()))[1])
+        for comp, extra in (("snappy", []), ("none", ["--compression", "none"]), ("default", [])):
+            out = d / f"{src_name}_{comp}.parquet"
+            run_bts("head", src, "-n", n, "-o", out, *extra)
+            md = pq.ParquetFile(out).metadata
+            codec = md.row_group(0).column(0).compression
+            assert codec == ("UNCOMPRESSED" if comp == "none" else "SNAPPY"), (comp, codec)
+            assert md.created_by.startswith("bts version"), md.created_by
+            check_written(out, want, f"{src_name}/{comp}")
+            # bts reads its own output back exactly (s timestamps come back as ms, so skip them).
+            same = ",".join(k for k, (t, _) in want.items() if t != pa.timestamp("ms") or k != "day")
+            assert bts_csv(out, "-n", n, "--cols", same) == bts_csv(src, "-n", n, "--cols", same), src_name
+
+
+@test
+def parquet_write_empty_one_row_and_large(ctx):
+    d = ctx.tmp / "pqw_sizes"
+    d.mkdir()
+    src = ctx.parquet["pa_default"]
+    for n in (0, 1, 2):
+        out = d / f"n{n}.parquet"
+        run_bts("head", src, "-n", n, "-o", out)
+        want = {k: (t, v[:n]) for k, (t, v) in written_expectation(src).items()}
+        check_written(out, want, f"{n} rows")
+        assert pq.ParquetFile(out).metadata.num_rows == n
+    # Header-only CSV -> empty Parquet with str columns.
+    (d / "hdr.csv").write_bytes(b"a,b\n")
+    run_bts("head", d / "hdr.csv", "-o", d / "hdr.parquet")
+    check_written(d / "hdr.parquet", {"a": (pa.string(), []), "b": (pa.string(), [])}, "header-only")
+    # 2.5M rows: three 1Mi-row row groups, several pages per chunk, nulls; checked whole.
+    rnd = random.Random(5)
+    n = 2_500_000
+    big = pa.table({
+        "ts": pa.array(range(10**15, 10**15 + n * 7, 7), pa.timestamp("ns")),
+        "k": pa.array([None if i % 101 == 0 else f"k{i % 977}" for i in range(n)], pa.string()),
+        "x": pa.array([None if i % 13 == 0 else i * 0.5 for i in range(n)], pa.float64()),
+        "q": pa.array([rnd.randrange(-10**12, 10**12) for _ in range(n)], pa.int64()),
+        "b": pa.array([None if i % 17 == 0 else i % 3 == 0 for i in range(n)], pa.bool_()),
+    })
+    pq.write_table(big, d / "big_src.parquet")
+    out = d / "big.parquet"
+    run_bts("head", d / "big_src.parquet", "-n", n, "-o", out)
+    md = pq.ParquetFile(out).metadata
+    assert md.num_rows == n and md.num_row_groups == 3, (md.num_rows, md.num_row_groups)
+    assert pq.read_table(out).equals(big), "pyarrow read differs"
+    assert pl.read_parquet(out).equals(pl.from_arrow(big)), "polars read differs"
+    con = duckdb.connect()
+    con.register("src", big)
+    diff = con.sql(f"SELECT count(*) FROM (SELECT * FROM read_parquet('{out}') EXCEPT ALL SELECT * FROM src)").fetchall()[0][0]
+    stats = con.sql(f"SELECT count(*), count(k), count(x), sum(q), count(b) FROM read_parquet('{out}')").fetchall()[0]
+    want_stats = con.sql("SELECT count(*), count(k), count(x), sum(q), count(b) FROM src").fetchall()[0]
+    con.close()
+    assert diff == 0 and stats == want_stats, (diff, stats, want_stats)
+
+
+@test
+def parquet_write_cli_options_and_ops(ctx):
+    d = ctx.tmp / "pqw_cli"
+    d.mkdir()
+    src = ctx.parquet["pa_default"]
+    ref = d / "ref.parquet"
+    run_bts("head", src, "-n", 500, "-o", ref)
+    # --format parquet: to stdout, to '-', to /dev/null, and to a file without the extension.
+    assert run_bts("head", src, "-n", 500, "--format", "parquet").stdout == ref.read_bytes()
+    assert run_bts("head", src, "-n", 500, "--format", "parquet", "-o", "-").stdout == ref.read_bytes()
+    run_bts("head", src, "-n", 500, "--format", "parquet", "-o", "/dev/null")
+    run_bts("head", src, "-n", 500, "--format", "parquet", "-o", d / "noext.out")
+    assert (d / "noext.out").read_bytes() == ref.read_bytes()
+    # An explicit --format csv wins over the .parquet extension.
+    run_bts("head", src, "-n", 5, "--format", "csv", "-o", d / "really_csv.parquet")
+    assert (d / "really_csv.parquet").read_bytes().startswith(b"ts,")
+    for bad in (["--compression", "zstd", "-o", d / "x.parquet"], ["--compression", "none"],
+                ["--compression", "none", "-o", d / "x.csv"], ["--format", "parquet", "-o", d / "x.parquet", "--format", "csv"]):
+        p = run_bts("head", src, *bad, ok=False)
+        assert p.returncode == 2, (bad, p.stderr)
+    # Every query command writes Parquet that matches its CSV output.
+    trades = d / "trades.parquet"
+    pq.write_table(pa.table({
+        "ts": pa.array(range(0, 600_000_000, 1_000_000), pa.timestamp("us")),
+        "k": pa.array([f"k{i % 7}" for i in range(600)]),
+        "x": pa.array([None if i % 11 == 0 else i * 0.25 for i in range(600)]),
+        "flag": pa.array([i % 2 == 0 for i in range(600)]),
+    }), trades)
+    queries = [
+        ["groupby", trades, "--by", "k", "--col", "x", "--ops", "sum,count,mean,min,max"],
+        ["groupby", trades, "--by", "flag", "--col", "x", "--ops", "count"],
+        ["bars", trades, "--ts", "ts", "--every", "1m", "--price", "x", "--by", "k"],
+        ["rolling", trades, "--col", "x", "--window", "5", "--ops", "sum,mean", "--by", "k", "--keep", "ts,k,flag,x"],
+        ["asof", trades, trades, "--on", "ts", "--by", "k", "--right-cols", "x,flag"],
+    ]
+    for q in queries:
+        out = d / f"{q[0]}.parquet"
+        run_bts(*q, "-o", out)
+        csv_text = run_bts(*q, "--format", "csv").stdout.decode()
+        assert bts_csv(out, "-n", 10**6) == csv_text, q
+        tbl = pq.read_table(out)
+        assert tbl.num_rows == len(csv_text.splitlines()) - 1, q
+
+
 # --- CSV ----------------------------------------------------------------------------------------
 
 def write_csv_rows(path, header, rows, lineterminator="\n"):

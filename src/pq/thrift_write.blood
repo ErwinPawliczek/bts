@@ -1,0 +1,127 @@
+// Original `bts` code (not adapted from Blood `pkg/parquet`).
+/// Apache Thrift TCompactProtocol encoder for the Parquet metadata `bts` writes (`PageHeader`,
+/// `FileMetaData` and everything nested in them).
+///
+/// Usage: call the `*_field` methods with ascending field ids (the short delta form is used when
+/// the id grows by 1..15), open nested structs with [[ThriftWriter.struct_begin]] or
+/// [[ThriftWriter.list_struct_begin]] and close them with [[ThriftWriter.struct_end]], and end
+/// the top-level struct with [[ThriftWriter.stop]].
+namespace bts.pq
+
+/// Compact-protocol encoder writing into `buf`.
+pub struct ThriftWriter {
+    pub buf: std.bytes.Bytes,
+    /// Last field id of the struct being written.
+    priv last: i16,
+    /// Saved `last` of every enclosing struct.
+    priv stack: Vec<i16>,
+}
+
+/// An empty encoder.
+pub fn ThriftWriter.new() -> ThriftWriter {
+    ThriftWriter { buf: std.bytes.Bytes.new(), last: 0, stack: Vec.new() }
+}
+
+/// Forget everything written (keeps the buffer's capacity).
+pub fn ThriftWriter.reset(mut w: ThriftWriter) {
+    w.buf.clear()
+    w.last = 0
+    w.stack.clear()
+}
+
+/// Append `v` as an unsigned LEB128 varint.
+priv fn put_uvarint(mut b: std.bytes.Bytes, v: u64) {
+    let x: u64 = v
+    while x >= 0x80 {
+        b.push_byte(((x & 0x7f) | 0x80).to_u8())
+        x = x >> 7
+    }
+    b.push_byte(x.to_u8())
+}
+
+/// ZigZag-map a signed integer so small magnitudes get short varints.
+@overflow(wrap)
+priv fn zigzag64(v: i64) -> u64 {
+    (v.to_u64() << 1) ^ (v >> 63).to_u64()
+}
+
+priv fn ThriftWriter.field_header(mut w: ThriftWriter, id: i16, ct: u8) {
+    let delta: i16 = id - w.last
+    if delta > 0 && delta <= 15 {
+        w.buf.push_byte((delta.to_u8() << 4) | ct)
+    } else {
+        w.buf.push_byte(ct)
+        put_uvarint(mut w.buf, zigzag64(id.to_i64()))
+    }
+    w.last = id
+}
+
+/// Field `id` holding an `i32`.
+pub fn ThriftWriter.i32_field(mut w: ThriftWriter, id: i16, v: i32) {
+    w.field_header(id, CT_I32)
+    put_uvarint(mut w.buf, zigzag64(v.to_i64()))
+}
+
+/// Field `id` holding an `i64`.
+pub fn ThriftWriter.i64_field(mut w: ThriftWriter, id: i16, v: i64) {
+    w.field_header(id, CT_I64)
+    put_uvarint(mut w.buf, zigzag64(v))
+}
+
+/// Field `id` holding a `bool` (the value lives in the field header).
+pub fn ThriftWriter.bool_field(mut w: ThriftWriter, id: i16, v: bool) {
+    w.field_header(id, if v { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+}
+
+/// Field `id` holding a `binary` / `string`.
+pub fn ThriftWriter.binary_field(mut w: ThriftWriter, id: i16, b: [u8]) {
+    w.field_header(id, CT_BINARY)
+    put_uvarint(mut w.buf, b.len())
+    w.buf.push_bytes(b)
+}
+
+/// Open the struct field `id` (close with [[ThriftWriter.struct_end]]).
+pub fn ThriftWriter.struct_begin(mut w: ThriftWriter, id: i16) {
+    w.field_header(id, CT_STRUCT)
+    w.stack.push(w.last)
+    w.last = 0
+}
+
+/// Open one struct element of a list (close with [[ThriftWriter.struct_end]]).
+pub fn ThriftWriter.list_struct_begin(mut w: ThriftWriter) {
+    w.stack.push(w.last)
+    w.last = 0
+}
+
+/// Close the innermost open struct.
+pub fn ThriftWriter.struct_end(mut w: ThriftWriter) {
+    w.buf.push_byte(CT_STOP)
+    w.last = w.stack.pop() ?? 0
+}
+
+/// End the top-level struct.
+pub fn ThriftWriter.stop(mut w: ThriftWriter) {
+    w.buf.push_byte(CT_STOP)
+}
+
+/// Field `id` holding a list of `n` elements of compact type `elem` (write them next).
+pub fn ThriftWriter.list_begin(mut w: ThriftWriter, id: i16, elem: u8, n: u64) {
+    w.field_header(id, CT_LIST)
+    if n < 15 {
+        w.buf.push_byte((n.to_u8() << 4) | elem)
+    } else {
+        w.buf.push_byte(0xf0u8 | elem)
+        put_uvarint(mut w.buf, n)
+    }
+}
+
+/// One `i32` list element.
+pub fn ThriftWriter.list_i32(mut w: ThriftWriter, v: i32) {
+    put_uvarint(mut w.buf, zigzag64(v.to_i64()))
+}
+
+/// One `binary` / `string` list element.
+pub fn ThriftWriter.list_binary(mut w: ThriftWriter, b: [u8]) {
+    put_uvarint(mut w.buf, b.len())
+    w.buf.push_bytes(b)
+}

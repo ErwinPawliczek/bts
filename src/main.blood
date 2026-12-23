@@ -2,10 +2,10 @@
 /// and Parquet. Query commands load only the columns they need.
 namespace bts
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 priv const USAGE: str = """
-bts 0.2.0 - Blood time-series analytics
+bts 0.3.0 - Blood time-series analytics
 
 usage: bts COMMAND [ARGS] [OPTIONS]
 
@@ -23,9 +23,11 @@ FILE is Parquet (detected by its PAR1 magic) or CSV/TSV (anything else; .tsv def
 FILE '-' reads standard input (for asof, only one of LEFT and RIGHT).
 
 common options:
-  --format FMT     table (default) or csv
-  -o PATH          write CSV to PATH instead of stdout (implies --format csv); PATH may be
-                   '-' (stdout), /dev/null, a FIFO; a .tsv PATH is written tab-separated
+  --format FMT     table (default), csv or parquet
+  -o PATH          write to PATH instead of stdout: Parquet when PATH ends in .parquet (or with
+                   --format parquet), else CSV (tab-separated for .tsv); PATH may be '-'
+                   (stdout), /dev/null or a FIFO
+  --compression C  Parquet page compression: snappy (default) or none
   --sort           sort unsorted input stably by time instead of failing (asof, bars, rolling)
 
 CSV options:
@@ -51,15 +53,16 @@ options:
 """
 
 priv const HEAD_HELP: str = """
-usage: bts head FILE|- [-n N] [--cols c1,c2] [--format table|csv] [-o OUT.csv] [CSV options]
+usage: bts head FILE|- [-n N] [--cols c1,c2] [--format table|csv|parquet] [-o OUT] [CSV options]
 
 Prints the first N rows.
 
 options:
   -n N             rows to show (default 10)
   --cols c1,c2     load only these columns, in this order
-  --format FMT     table (default) or csv
-  -o PATH          write CSV to PATH (implies --format csv)
+  --format FMT     table (default), csv or parquet
+  -o PATH          write to PATH: Parquet for *.parquet, else CSV (*.tsv: tabs); '-' is stdout
+  --compression C  Parquet page compression: snappy (default) or none
   --ts c1,c2       CSV: parse these columns as timestamps (ISO-8601 text or integer ticks)
   --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
   --no-header      CSV has no header line
@@ -68,7 +71,7 @@ options:
 
 priv const ASOF_HELP: str = """
 usage: bts asof LEFT RIGHT --on TS [--right-on TS] [--by KEY] [--left-cols c1,c2]
-                [--right-cols c1,c2] [--sort] [--format table|csv] [-o OUT.csv] [CSV options]
+                [--right-cols c1,c2] [--sort] [--format table|csv|parquet] [-o OUT] [CSV options]
 
 Backward as-of join: for every LEFT row, the last RIGHT row whose time is <= the left time
 (within the same KEY with --by). On duplicate right times the last such row wins. Rows with a
@@ -86,8 +89,9 @@ options:
   --left-cols L    left columns to output, in order (default: all)
   --right-cols R   right columns to output, in order (default: all except KEY)
   --sort           sort unsorted inputs stably by time instead of failing
-  --format FMT     table (default) or csv
-  -o PATH          write CSV to PATH (implies --format csv)
+  --format FMT     table (default), csv or parquet
+  -o PATH          write to PATH: Parquet for *.parquet, else CSV (*.tsv: tabs); '-' is stdout
+  --compression C  Parquet page compression: snappy (default) or none
   --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
   --no-header      CSV has no header line
   --ts-unit U      unit of CSV time columns (ISO text or integer ticks): ns, us (default), ms, s
@@ -95,7 +99,7 @@ options:
 
 priv const BARS_HELP: str = """
 usage: bts bars FILE --ts TS --every DUR --price PX [--volume VOL] [--by KEY] [--sort]
-                [--format table|csv] [-o OUT.csv] [CSV options]
+                [--format table|csv|parquet] [-o OUT] [CSV options]
 
 Time buckets with OHLCV bars. Each row with a non-null time goes to the bucket
 floor(ts / DUR) * DUR. Output columns: bucket, KEY (with --by), open, high, low, close,
@@ -111,8 +115,9 @@ options:
   --volume VOL     volume column (f64 or i64)
   --by KEY         key column (i64 or str): one bar series per key
   --sort           sort unsorted input stably by time instead of failing
-  --format FMT     table (default) or csv
-  -o PATH          write CSV to PATH (implies --format csv)
+  --format FMT     table (default), csv or parquet
+  -o PATH          write to PATH: Parquet for *.parquet, else CSV (*.tsv: tabs); '-' is stdout
+  --compression C  Parquet page compression: snappy (default) or none
   --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
   --no-header      CSV has no header line
   --ts-unit U      unit of the CSV time column (ISO text or integer ticks): ns, us (default), ms, s
@@ -120,7 +125,7 @@ options:
 
 priv const ROLLING_HELP: str = """
 usage: bts rolling FILE --col X --window W --ops sum,mean,min,max [--by KEY] [--ts TS]
-                [--sort] [--min-periods M] [--keep c1,c2] [--format table|csv] [-o OUT.csv]
+                [--sort] [--min-periods M] [--keep c1,c2] [--format table|csv|parquet] [-o OUT]
                 [CSV options]
 
 Rolling aggregates over the current row and the W - 1 rows before it (within the same KEY with
@@ -137,16 +142,17 @@ options:
   --sort           sort unsorted input stably by --ts instead of failing
   --min-periods M  minimum valid values per window (1..W, default 1)
   --keep L         columns to copy into the output (default: TS, KEY, X)
-  --format FMT     table (default) or csv
-  -o PATH          write CSV to PATH (implies --format csv)
+  --format FMT     table (default), csv or parquet
+  -o PATH          write to PATH: Parquet for *.parquet, else CSV (*.tsv: tabs); '-' is stdout
+  --compression C  Parquet page compression: snappy (default) or none
   --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
   --no-header      CSV has no header line
   --ts-unit U      unit of the CSV time column (ISO text or integer ticks): ns, us (default), ms, s
 """
 
 priv const GROUPBY_HELP: str = """
-usage: bts groupby FILE --by KEY --col X --ops sum,count,mean,min,max [--format table|csv]
-                   [-o OUT.csv] [CSV options]
+usage: bts groupby FILE --by KEY --col X --ops sum,count,mean,min,max [--format table|csv|parquet]
+                   [-o OUT] [CSV options]
 
 Hash group-by. Null keys form their own group (listed last); other groups are sorted by key
 (i64 ascending, str bytewise). Null and NaN values are skipped: count is the number of remaining
@@ -157,8 +163,9 @@ options:
   --by KEY         key column (i64, timestamp or str)
   --col X          value column (f64 or i64)
   --ops OPS        comma-separated: sum, count, mean, min, max
-  --format FMT     table (default) or csv
-  -o PATH          write CSV to PATH (implies --format csv)
+  --format FMT     table (default), csv or parquet
+  -o PATH          write to PATH: Parquet for *.parquet, else CSV (*.tsv: tabs); '-' is stdout
+  --compression C  Parquet page compression: snappy (default) or none
   --delimiter C    CSV field delimiter: one character, or 'tab' (alias --delim)
   --no-header      CSV has no header line
 """
@@ -188,15 +195,15 @@ priv fn value_options(cmd: str) -> Vec<str> {
     let out: Vec<str> = if cmd == "info" {
         ["--ts", "--ts-unit"]
     } else if cmd == "head" {
-        ["-n", "--cols", "--format", "-o", "--ts", "--ts-unit"]
+        ["-n", "--cols", "--format", "-o", "--compression", "--ts", "--ts-unit"]
     } else if cmd == "asof" {
-        ["--on", "--right-on", "--by", "--left-cols", "--right-cols", "--format", "-o", "--ts-unit"]
+        ["--on", "--right-on", "--by", "--left-cols", "--right-cols", "--format", "-o", "--compression", "--ts-unit"]
     } else if cmd == "bars" {
-        ["--ts", "--every", "--price", "--volume", "--by", "--format", "-o", "--ts-unit"]
+        ["--ts", "--every", "--price", "--volume", "--by", "--format", "-o", "--compression", "--ts-unit"]
     } else if cmd == "rolling" {
-        ["--col", "--window", "--ops", "--by", "--ts", "--min-periods", "--keep", "--format", "-o", "--ts-unit"]
+        ["--col", "--window", "--ops", "--by", "--ts", "--min-periods", "--keep", "--format", "-o", "--compression", "--ts-unit"]
     } else {
-        ["--by", "--col", "--ops", "--format", "-o"]
+        ["--by", "--col", "--ops", "--format", "-o", "--compression"]
     }
     out.append_move(move csv)
     out
@@ -369,21 +376,53 @@ priv fn parse_delimiter(v: str) -> u8 fails { BtsError } {
 
 /// Output format and destination.
 priv struct OutputOptions {
-    priv csv: bool,
+    priv format: OutputFormat,
     priv path: Option<str>,
+    priv compression: ParquetCompression,
+}
+
+/// What a result is written as.
+@derive(Copy, Eq, Show)
+priv enum OutputFormat {
+    Table,
+    Csv,
+    Parquet,
+}
+
+/// Whether `path` names a Parquet file by its extension.
+priv fn is_parquet_path(path: str) -> bool {
+    path.ends_with(".parquet") || path.ends_with(".PARQUET") || path.ends_with(".pq")
 }
 
 priv fn output_options(a: Args) -> OutputOptions fails { BtsError } {
     let fmt: Option<str> = opt(a, "--format")
-    if fmt is .Some(f) && f != "table" && f != "csv" {
-        fail BtsError.Usage { msg: "--format expects 'table' or 'csv', got '$f'" }
+    if fmt is .Some(f) && f != "table" && f != "csv" && f != "parquet" {
+        fail BtsError.Usage { msg: "--format expects 'table', 'csv' or 'parquet', got '$f'" }
     }
     let path: Option<str> = opt(a, "-o")
     if path.is_some() && fmt is .Some(f) && f == "table" {
-        fail BtsError.Usage { msg: "-o writes CSV; it cannot be combined with --format table" }
+        fail BtsError.Usage { msg: "-o writes CSV or Parquet; it cannot be combined with --format table" }
     }
-    let csv: bool = path.is_some() || (fmt is .Some(f) && f == "csv")
-    OutputOptions { csv: csv, path: path }
+    // An explicit --format wins; otherwise -o picks Parquet by extension, else CSV.
+    let format: OutputFormat = match fmt {
+        .Some(f) => if f == "csv" { .Csv } else if f == "parquet" { .Parquet } else { .Table },
+        .None => match path {
+            .Some(pth) => if is_parquet_path(pth) { .Parquet } else { .Csv },
+            .None => .Table,
+        },
+    }
+    let compression: ParquetCompression = match opt(a, "--compression") {
+        .Some(c) => {
+            if format != .Parquet {
+                fail BtsError.Usage { msg: "--compression applies only to Parquet output (-o FILE.parquet or --format parquet)" }
+            }
+            parse_parquet_compression(c) ?? {
+                fail BtsError.Usage { msg: "--compression expects 'snappy' or 'none', got '$c'" }
+            }
+        },
+        .None => .Snappy,
+    }
+    OutputOptions { format: format, path: path, compression: compression }
 }
 
 /// Name of standard input in messages (the operand `-`).
@@ -481,16 +520,23 @@ priv fn emit(out: [u8]) needs { std.sys.Stdio } fails { BtsError } {
 
 /// Print or write a result table.
 priv fn emit_table(t: Table, oo: OutputOptions, limit: u64) needs { std.sys.Fs, std.sys.Stdio } fails { BtsError } {
-    let out = std.bytes.Bytes.new()
-    if oo.csv {
-        let tsv: bool = oo.path is .Some(p) && (p.ends_with(".tsv") || p.ends_with(".TSV"))
-        let wo = CsvWriteOptions.default()
-        if tsv {
-            wo.delimiter = 9u8
-        }
-        write_csv(t, wo, mut out)
-    } else {
-        render_table(t, 0, limit, PrintOptions.default(), mut out)
+    let out: std.bytes.Bytes = match oo.format {
+        .Parquet => write_parquet(t, ParquetWriteOptions { compression: oo.compression, created_by: "bts version $VERSION" })?,
+        .Csv => {
+            let tsv: bool = oo.path is .Some(p) && (p.ends_with(".tsv") || p.ends_with(".TSV"))
+            let wo = CsvWriteOptions.default()
+            if tsv {
+                wo.delimiter = 9u8
+            }
+            let b = std.bytes.Bytes.new()
+            write_csv(t, wo, mut b)
+            b
+        },
+        .Table => {
+            let b = std.bytes.Bytes.new()
+            render_table(t, 0, limit, PrintOptions.default(), mut b)
+            b
+        },
     }
     match oo.path {
         .Some(path) => write_output(path, out.into_vec())?,

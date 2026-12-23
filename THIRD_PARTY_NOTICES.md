@@ -27,6 +27,13 @@ Each adapted file starts with a header naming its upstream file and this license
 The CSV reader/writer (`src/csv_io.blood`) is original code; nothing from Blood's `pkg/csv` was
 copied or adapted.
 
+The Parquet *writer* is original `bts` code, written for this project rather than adapted from
+upstream (each file says so in its first line): `src/pq/writer.blood` (file/page layout),
+`src/pq/thrift_write.blood` (Thrift compact encoder) and `src/pq/snappy_compress.blood` (Snappy
+block compressor). It shares only the enums and helper functions of the adapted files above
+(e.g. `PhysicalType`, `codec_code`, and the Thrift type tags in `src/pq/thrift.blood`). Blood's
+`pkg/snappy` compressor was not used.
+
 ### MIT License
 
 ```

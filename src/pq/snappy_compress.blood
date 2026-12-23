@@ -1,0 +1,134 @@
+// Original `bts` code (not adapted from Blood `pkg/parquet` or `pkg/snappy`).
+/// Raw Snappy block compressor for Parquet `SNAPPY` pages (format per Google's
+/// `format_description.txt`): a varint uncompressed length, then literal, copy-1 and copy-2
+/// elements.
+///
+/// The input is split into independent 64 KiB blocks (so every copy offset fits in 16 bits).
+/// Each block is scanned with a 16384-entry hash table of 4-byte sequences; misses advance with
+/// growing strides (incompressible data is skipped quickly), matches are extended 8 bytes at a
+/// time and emitted as copy-1 (length 4..11, offset < 2048) or copy-2 elements.
+namespace bts.pq
+
+priv const SNAPPY_BLOCK: u64 = 65536
+priv const SNAPPY_TABLE: u64 = 16384
+
+@overflow(wrap)
+@inline(always)
+priv fn snappy_hash(x: u32) -> u64 {
+    ((x * 0x1e35a7bdu32) >> 18u32).to_u64()
+}
+
+/// Append `src[from..to]` as literal elements.
+priv fn snappy_literal(mut out: std.bytes.Bytes, src: [u8], from: u64, to: u64) {
+    if to <= from {
+        return
+    }
+    let m: u64 = to - from - 1
+    if m < 60 {
+        out.push_byte((m << 2).to_u8())
+    } else if m < 256 {
+        out.push_byte(240u8)
+        out.push_byte(m.to_u8())
+    } else if m < 65536 {
+        out.push_byte(244u8)
+        out.push_u16_le(m.to_u16())
+    } else if m < 16_777_216 {
+        out.push_byte(248u8)
+        out.push_u24_le(m.to_u32())
+    } else {
+        out.push_byte(252u8)
+        out.push_u32_le(m.to_u32())
+    }
+    out.push_bytes(src[from..to])
+}
+
+/// One copy-2 element (`1 <= len <= 64`, `offset < 65536`).
+@inline(always)
+priv fn snappy_copy2(mut out: std.bytes.Bytes, offset: u64, len: u64) {
+    out.push_byte((((len - 1) << 2) | 2).to_u8())
+    out.push_u16_le(offset.to_u16())
+}
+
+/// Copy elements for a match of `len >= 4` bytes at distance `offset` (`1..65535`).
+priv fn snappy_copy(mut out: std.bytes.Bytes, offset: u64, len_in: u64) {
+    let len: u64 = len_in
+    while len >= 68 {
+        snappy_copy2(mut out, offset, 64)
+        len -= 64
+    }
+    if len > 64 {
+        snappy_copy2(mut out, offset, 60)
+        len -= 60
+    }
+    if len <= 11 && offset < 2048 {
+        out.push_byte((((offset >> 8) << 5) | ((len - 4) << 2) | 1).to_u8())
+        out.push_byte((offset & 0xff).to_u8())
+    } else {
+        snappy_copy2(mut out, offset, len)
+    }
+}
+
+/// Length of the common prefix of `src[a..]` and `src[b..]` (`a < b`), stopping at `end`.
+@inline
+priv fn snappy_match_len(src: [u8], a: u64, b: u64, end: u64) -> u64 {
+    let m: u64 = 0
+    while b + m + 8 <= end {
+        let x: u64 = std.bytes.load_u64_le(src, a + m) ^ std.bytes.load_u64_le(src, b + m)
+        if x != 0 {
+            return m + x.trailing_zeros() / 8
+        }
+        m += 8
+    }
+    while b + m < end && src[a + m] == src[b + m] {
+        m += 1
+    }
+    m
+}
+
+/// Compress the block `src[bs..be]` (at most 64 KiB) into `out`.
+priv fn snappy_block(src: [u8], bs: u64, be: u64, mut out: std.bytes.Bytes, mut table: Vec<u16>) {
+    if be - bs < 16 {
+        snappy_literal(mut out, src, bs, be)
+        return
+    }
+    for i in 0..SNAPPY_TABLE {
+        table[i] = 0u16
+    }
+    let limit: u64 = be - 4
+    let ip: u64 = bs
+    let anchor: u64 = bs
+    let skip: u64 = 32
+    while ip <= limit {
+        let cur: u32 = std.bytes.load_u32_le(src, ip)
+        let h: u64 = snappy_hash(cur)
+        let cand: u64 = bs + table[h].to_u64()
+        table[h] = (ip - bs).to_u16()
+        if cand < ip && std.bytes.load_u32_le(src, cand) == cur {
+            snappy_literal(mut out, src, anchor, ip)
+            let m: u64 = 4 + snappy_match_len(src, cand + 4, ip + 4, be)
+            snappy_copy(mut out, ip - cand, m)
+            ip += m
+            anchor = ip
+            skip = 32
+        } else {
+            ip += skip >> 5
+            skip += 1
+        }
+    }
+    snappy_literal(mut out, src, anchor, be)
+}
+
+/// Append the raw Snappy encoding of `src` to `out` (`table` is reusable scratch).
+pub fn snappy_compress(src: [u8], mut out: std.bytes.Bytes, mut table: Vec<u16>) {
+    put_uvarint(mut out, src.len())
+    if table.len() != SNAPPY_TABLE {
+        table = Vec.filled(SNAPPY_TABLE, 0u16)
+    }
+    let n: u64 = src.len()
+    let bs: u64 = 0
+    while bs < n {
+        let be: u64 = if n - bs > SNAPPY_BLOCK { bs + SNAPPY_BLOCK } else { n }
+        snappy_block(src, bs, be, mut out, mut table)
+        bs = be
+    }
+}

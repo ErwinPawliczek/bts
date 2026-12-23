@@ -806,7 +806,57 @@ def test_cli_help_usage_and_output(files, seeds):
     assert "x_sum" in table and "rows x 3 columns]" in table, table
 
 
-TESTS = [test_asof, test_asof_options_and_unsorted, test_asof_mixed_units, test_bars, test_bars_unsorted, test_rolling,
+def arrow_cell_text(v, typ):
+    """bts CSV text of an Arrow value of type `typ` (None for null)."""
+    if v is None:
+        return None
+    if pa.types.is_timestamp(typ):
+        return iso(v, typ.unit)
+    if pa.types.is_boolean(typ):
+        return "true" if v else "false"
+    return str(v)
+
+
+def test_parquet_output(files, seeds):
+    """Every operation's `-o out.parquet` result, read by Polars and DuckDB, equals its CSV output."""
+    for seed in range(seeds):
+        rnd = random.Random(f"pq-out-{seed}")
+        kk = rnd.choice(["str", "i64"])
+        data = gen_series(rnd, rnd.choice(SIZES), key_kind=kk, p_null_ts=0.03, p_null_key=0.05, p_null_x=0.1, p_nan=0.05)
+        f, _ = files.write(data, "parquet", rnd)
+        queries = [
+            ["asof", f, f, "--on", "ts", "--by", "k", "--right-cols", "x,vol,tag"],
+            ["bars", f, "--ts", "ts", "--every", rnd.choice(["1s", "1m", "250ms"]), "--price", "x", "--volume", "vol", "--by", "k"],
+            ["rolling", f, "--col", "x", "--window", str(rnd.randint(1, 9)), "--ops", "sum,mean,min,max", "--by", "k"],
+            ["groupby", f, "--by", "k", "--col", rnd.choice(["x", "vol"]), "--ops", "sum,count,mean,min,max"],
+        ]
+        for q in queries:
+            header, body = bts_rows(*q)
+            out = files.tmp / f"pqout{seed}_{q[0]}.parquet"
+            bts(*q, "-o", out, "--compression", rnd.choice(["snappy", "none"]))
+            con = duckdb.connect()
+            readers = {"polars": pl.read_parquet(out).to_arrow(),
+                       "duckdb": con.sql(f"SELECT * FROM read_parquet('{out}')").arrow().read_all()}
+            con.close()
+            for reader, tbl in readers.items():
+                ctx = f"parquet output seed={seed} {q[0]} via {reader}"
+                STATS["cases"] += 1
+                assert tbl.column_names == header, f"{ctx}: {tbl.column_names} != {header}"
+                assert tbl.num_rows == len(body), f"{ctx}: {tbl.num_rows} rows != {len(body)}"
+                for j, name in enumerate(header):
+                    col = tbl.column(name)
+                    typ = col.type
+                    vals = col.cast(pa.int64()).to_pylist() if pa.types.is_timestamp(typ) else col.to_pylist()
+                    for i, v in enumerate(vals):
+                        STATS["cells"] += 1
+                        got, want = arrow_cell_text(v, typ), body[i][j]
+                        if pa.types.is_floating(typ) and got is not None and want is not None:
+                            assert same_float(float(want), v), f"{ctx}: {name}[{i}] {v!r} != {want!r}"
+                        else:
+                            assert got == want, f"{ctx}: {name}[{i}] {got!r} != {want!r}"
+
+
+TESTS = [test_asof, test_asof_options_and_unsorted, test_asof_mixed_units, test_parquet_output, test_bars, test_bars_unsorted, test_rolling,
          test_rolling_unsorted_and_errors, test_groupby, test_cli_help_usage_and_output]
 
 

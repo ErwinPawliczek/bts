@@ -252,6 +252,79 @@ priv fn finish_sink(move sink: bts.pq.ColumnSink, name: str, ty: ColType) -> Col
 }
 
 // ---------------------------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------------------------
+
+/// Page compression for written Parquet files.
+@derive(Copy, Eq, Show)
+pub enum ParquetCompression {
+    None,
+    Snappy,
+}
+
+/// Parse `none` / `uncompressed` / `snappy` (case-insensitive).
+pub fn parse_parquet_compression(s: str) -> Option<ParquetCompression> {
+    let lower = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        lower.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    let l: str = lower.into_str_lossy()
+    if l == "none" || l == "uncompressed" { .Some(.None) }
+    else if l == "snappy" { .Some(.Snappy) }
+    else { .None }
+}
+
+/// How to write a Parquet file.
+pub struct ParquetWriteOptions {
+    /// Page compression.
+    pub compression: ParquetCompression = .Snappy
+    /// Rows per row group (the last one may be shorter; at least 1).
+    pub row_group_rows: u64 = 1_048_576
+    /// The footer's `created_by`.
+    pub created_by: str = "bts"
+}
+
+/// Encode `t` as a complete Parquet file.
+///
+/// Type mapping: `Int64` -> `INT64`; `Float64` -> `DOUBLE`; `Utf8` -> `BYTE_ARRAY` `STRING`;
+/// `Bool` -> `BOOLEAN`; `Timestamp[ms|us|ns]` -> `INT64` `TIMESTAMP(isAdjustedToUTC=false, unit)`;
+/// `Timestamp[s]` -> `TIMESTAMP(ms)` (Parquet has no seconds unit; values * 1000, checked).
+/// Every column is `OPTIONAL`; nulls are preserved exactly.
+pub fn write_parquet(t: Table, opts: ParquetWriteOptions) -> std.bytes.Bytes fails { BtsError } {
+    let specs: Vec<bts.pq.LeafSpec> = Vec.with_capacity(t.num_cols())
+    for c in t.columns {
+        let kind: bts.pq.LeafKind = match c.col_type() {
+            .Int64 => .Int64,
+            .Float64 => .Double,
+            .Utf8 => .Utf8,
+            .Bool => .Bool,
+            .Timestamp { unit } => match unit {
+                .S => .Timestamp { unit: .Millis, scale: 1000 },
+                .Ms => .Timestamp { unit: .Millis, scale: 1 },
+                .Us => .Timestamp { unit: .Micros, scale: 1 },
+                .Ns => .Timestamp { unit: .Nanos, scale: 1 },
+            },
+        }
+        specs.push(bts.pq.LeafSpec { name: c.name.clone(), kind: kind })
+    }
+    let codec: bts.pq.CompressionCodec = match opts.compression {
+        .None => .Uncompressed,
+        .Snappy => .Snappy,
+    }
+    let w = bts.pq.FileWriter.new(move specs, codec)?
+    let n: u64 = t.num_rows()
+    let step: u64 = if opts.row_group_rows == 0 { 1 } else { opts.row_group_rows }
+    let start: u64 = 0
+    while start < n {
+        let len: u64 = if n - start < step { n - start } else { step }
+        w.write_row_group(t.columns, start, len)?
+        start += len
+    }
+    w.finish(opts.created_by)
+}
+
+// ---------------------------------------------------------------------------------------------
 // Metadata summary (`bts info`)
 // ---------------------------------------------------------------------------------------------
 

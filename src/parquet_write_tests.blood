@@ -1,0 +1,202 @@
+/// Parquet writer tests: `write_parquet` output decoded by `decode_parquet` must reproduce the
+/// table exactly (types, values, nulls) for every column type, null pattern, codec, page and
+/// row-group layout.
+namespace bts
+
+/// Write `t` and read it back with the default reader.
+priv fn pq_roundtrip(t: Table, opts: ParquetWriteOptions) -> Table fails { BtsError } {
+    let bytes = write_parquet(t, opts)?
+    decode_parquet(bytes.view_of(), "roundtrip", ParquetOptions {})?
+}
+
+/// Deterministic pseudo-random u64 sequence.
+priv fn rnd_u64(n: u64, seed: u64) -> Vec<u64> {
+    let s: u64 = seed
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        s = s ^ (s >> 12)
+        s = s ^ (s << 25)
+        s = s ^ (s >> 27)
+        out.push(s.wrapping_mul(2685821657736338717))
+    }
+    out
+}
+
+/// A table with every column type; null patterns: none, random, long runs, all, alternating.
+priv fn all_types_table(n: u64, seed: u64) -> Table fails { BtsError } {
+    let r = rnd_u64(n, seed)
+    let ints: Vec<i64> = [x.to_i64() for x in r]
+    let floats: Vec<f64> = [(x % 2_000_001).to_f64() / 7.0 - 100000.0 for x in r]
+    let ts_ns: Vec<i64> = [1_700_000_000_000_000_000 + (x % 1_000_000_000_000).to_i64() for x in r]
+    let ts_s: Vec<i64> = [(x % 4_000_000_000).to_i64() - 2_000_000_000 for x in r]
+    let bools: Vec<bool> = [(x >> 7) % 3 == 0 for x in r]
+    let s = StringCol.new()
+    for i in 0..n {
+        let k: u64 = r[i] % 5
+        if k == 0 {
+            s.push("")
+        } else if k == 1 {
+            s.push("naïve ✓ \"q\", x")
+        } else {
+            let v: str = "id-"
+            std.text.push_u64(mut v, r[i] % 100000)
+            s.push(v)
+        }
+    }
+    let random_nulls: Vec<bool> = [x % 7 != 3 for x in r]
+    let runs: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        runs.push((i / 37) % 3 != 1)
+    }
+    let all_null: Vec<bool> = Vec.filled(n, false)
+    let alternating: Vec<bool> = [i % 2 == 0 for i in 0..n]
+    let special: Vec<f64> = [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, -0.0, 5e-324, 1.7976931348623157e308]
+    for i in 0..n {
+        if i < special.len() {
+            floats[i] = special[i]
+        }
+    }
+    if n > 2 {
+        ints[0] = std.i64.MAX
+        ints[1] = std.i64.MIN
+    }
+    Table.from_columns([
+        Column.from_i64("i64", ints.clone()),
+        Column.from_i64("i64_nulls", ints.clone()).with_validity(NullBitmap.from_flags(random_nulls))?,
+        Column.from_f64("f64", floats.clone()),
+        Column.from_f64("f64_runs", floats).with_validity(NullBitmap.from_flags(runs))?,
+        Column.from_timestamps("ts_ns", ts_ns.clone(), .Ns),
+        Column.from_timestamps("ts_us", ts_ns.clone(), .Us).with_validity(NullBitmap.from_flags(alternating))?,
+        Column.from_timestamps("ts_ms", ts_ns, .Ms),
+        Column.from_strings("s", s.clone()),
+        Column.from_strings("s_nulls", s).with_validity(NullBitmap.from_flags(random_nulls))?,
+        Column { name: "b", data: .Bool { v: bools.clone() }, validity: .None },
+        Column { name: "b_nulls", data: .Bool { v: bools }, validity: .None }.with_validity(NullBitmap.from_flags(runs))?,
+        Column.from_i64("all_null", Vec.filled(n, 0i64)).with_validity(NullBitmap.from_flags(all_null))?,
+        Column.from_timestamps("ts_s", ts_s, .S),
+    ])?
+}
+
+/// `t` as the reader returns it: seconds become milliseconds.
+priv fn expected_after_write(t: Table) -> Table fails { BtsError } {
+    let cols: Vec<Column> = Vec.new()
+    for c in t.columns {
+        if c.col_type() is .Timestamp { unit: .S } {
+            cols.push(c.to_time_unit(.Ms)?)
+        } else {
+            cols.push(c.clone())
+        }
+    }
+    Table.from_columns(move cols)?
+}
+
+/// Text of row `i` of `c` (`null` for nulls); floats print their shortest exact form, so text
+/// equality is value equality (NaN, -0.0 and infinities included).
+priv fn cell(c: Column, i: u64) -> str {
+    if c.is_null(i) {
+        return "null"
+    }
+    let out = std.bytes.Bytes.new()
+    push_cell_text(mut out, c, i)
+    out.into_str_lossy()
+}
+
+/// Same names, types, null positions and non-null values (null slots may differ: the reader
+/// zero-fills them).
+priv fn assert_tables_equal(got: Table, want: Table) needs { std.test.Asserts } {
+    std.test.assert_eq("names", got.names(), want.names())
+    std.test.assert_eq("rows", got.num_rows(), want.num_rows())
+    for i in 0..want.columns.len() {
+        let g = got.columns[i]
+        let w = want.columns[i]
+        std.test.assert_eq("type of ${w.name}", g.col_type(), w.col_type())
+        std.test.assert_eq("nulls of ${w.name}", g.null_count(), w.null_count())
+        std.test.assert_eq("validity of ${w.name}", g.validity, w.validity)
+        for k in 0..w.len() {
+            let gc: str = cell(g, k)
+            let wc: str = cell(w, k)
+            if gc != wc {
+                std.test.assert_eq("${w.name}[$k]", gc, wc)
+            }
+        }
+    }
+}
+
+test "parquet writer round trips every type and null pattern" {
+    for n in [1u64, 2, 9, 100, 1000] {
+        let t = all_types_table(n, n + 3)?
+        let want = expected_after_write(t)?
+        assert_tables_equal(pq_roundtrip(t, ParquetWriteOptions {})?, want)
+        assert_tables_equal(pq_roundtrip(t, ParquetWriteOptions { compression: .None })?, want)
+    }
+}
+
+test "parquet writer splits row groups and pages" {
+    // 300k rows: several 131072-row INT64 pages per chunk and three row groups.
+    let t = all_types_table(300_000, 42)?
+    let bytes = write_parquet(t, ParquetWriteOptions { row_group_rows: 120_000 })?
+    let info = parquet_info(bytes.view_of(), "big")?
+    assert info.row_groups == 3
+    assert info.num_rows == 300_000
+    assert info.columns[1].nulls == .Some(t.col("i64_nulls")?.null_count())
+    assert info.columns[0].codecs == "SNAPPY"
+    let back = decode_parquet(bytes.view_of(), "big", ParquetOptions {})?
+    assert_tables_equal(back, expected_after_write(t)?)
+    // Row groups of one row each.
+    let small = all_types_table(5, 1)?
+    let b1 = write_parquet(small, ParquetWriteOptions { row_group_rows: 1, compression: .None })?
+    assert parquet_info(b1.view_of(), "one")?.row_groups == 5
+    assert_tables_equal(decode_parquet(b1.view_of(), "one", ParquetOptions {})?, expected_after_write(small)?)
+}
+
+test "parquet writer splits long strings into several pages" {
+    let s = StringCol.new()
+    let valid: Vec<bool> = []
+    let big: str = ""
+    for _ in 0u64..1000 {
+        big.push("0123456789")
+    }
+    for i in 0u64..5000 {
+        if i % 11 == 5 {
+            s.push_empty()
+            valid.push(false)
+        } else {
+            s.push(big)
+            valid.push(true)
+        }
+    }
+    let t = Table.from_columns([Column.from_strings("s", move s).with_validity(NullBitmap.from_flags(valid))?])?
+    assert_tables_equal(pq_roundtrip(t, ParquetWriteOptions {})?, t)
+}
+
+test "parquet writer empty one row and zero column tables" {
+    let empty = Table.from_columns([
+        Column.from_i64("a", []),
+        Column.from_strings("s", StringCol.new()),
+        Column.from_timestamps("t", [], .S),
+        Column { name: "b", data: .Bool { v: [] }, validity: .None },
+    ])?
+    let back = pq_roundtrip(empty, ParquetWriteOptions {})?
+    assert back.num_rows() == 0
+    assert back.names() == ["a", "s", "t", "b"]
+    assert back.col("t")?.col_type() == .Timestamp { unit: .Ms }
+    assert back.col("b")?.col_type() == .Bool
+    let one = all_types_table(1, 5)?
+    assert_tables_equal(pq_roundtrip(one, ParquetWriteOptions {})?, expected_after_write(one)?)
+    let none = Table.new()
+    let nb = write_parquet(none, ParquetWriteOptions {})?
+    assert parquet_info(nb.view_of(), "none")?.columns.len() == 0
+}
+
+test "parquet writer seconds overflowing milliseconds fail" {
+    let t = Table.from_columns([Column.from_timestamps("t", [0, 9_300_000_000_000_000], .S)])?
+    let msg = try { let _ = write_parquet(t, ParquetWriteOptions {})?; "" } catch {
+        e => e.message(),
+    }
+    assert msg.contains("'t'")
+    assert msg.contains("overflows i64")
+    assert parse_parquet_compression("SNAPPY") == .Some(.Snappy)
+    assert parse_parquet_compression("none") == .Some(.None)
+    assert parse_parquet_compression("Uncompressed") == .Some(.None)
+    assert parse_parquet_compression("zstd") == .None
+}

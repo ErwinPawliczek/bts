@@ -1,0 +1,458 @@
+// Original `bts` code (not adapted from Blood `pkg/parquet`).
+/// Parquet file writer: `PAR1`, then row groups of column chunks made of V1 data pages, then the
+/// Thrift-encoded `FileMetaData`, its 4-byte little-endian length, and `PAR1`.
+///
+/// Every column is written `OPTIONAL` (max definition level 1, no repetition levels):
+/// - definition levels: 4-byte length + RLE/bit-packed hybrid of bit width 1 (RLE runs for runs
+///   of 16+ equal flags, bit-packed groups of 8 otherwise);
+/// - values: `PLAIN` (non-null values only; `BOOLEAN` bit-packed LSB-first);
+/// - pages of about [[PAGE_TARGET_BYTES]] (at most [[PAGE_MAX_ROWS]] rows), each compressed on
+///   its own (`UNCOMPRESSED` or `SNAPPY`);
+/// - column chunk statistics carry the null count.
+///
+/// Row groups are appended to an in-memory buffer by [[FileWriter.write_row_group]]; offsets are
+/// tracked as absolute file positions so the buffer could later be streamed out per row group.
+namespace bts.pq
+
+/// Encoded page size the writer aims for (uncompressed value bytes).
+pub const PAGE_TARGET_BYTES: u64 = 1_048_576
+
+/// Most rows in one data page.
+pub const PAGE_MAX_ROWS: u64 = 1_048_576
+
+/// What a `bts` column is written as.
+@derive(Copy, Eq, Show)
+pub enum LeafKind {
+    /// `INT64`, no annotation.
+    Int64,
+    /// `DOUBLE`.
+    Double,
+    /// `INT64` annotated `TIMESTAMP(isAdjustedToUTC=false, unit)`; values multiplied by `scale`
+    /// (checked) on the way out (e.g. 1000 to write seconds as milliseconds).
+    Timestamp { unit: TimeUnitKind, scale: i64 }
+    /// `BYTE_ARRAY` annotated `STRING` (converted type `UTF8`).
+    Utf8,
+    /// `BOOLEAN`.
+    Bool,
+}
+
+/// One output column: its name and how it is written.
+@derive(Eq, Show)
+pub struct LeafSpec {
+    pub name: str,
+    pub kind: LeafKind,
+}
+
+priv fn LeafKind.physical(k: LeafKind) -> PhysicalType {
+    match k {
+        .Int64 | .Timestamp { .. } => .Int64,
+        .Double => .Double,
+        .Utf8 => .ByteArray,
+        .Bool => .Boolean,
+    }
+}
+
+/// Footer facts about one written column chunk.
+@derive(Copy, Eq, Show)
+priv struct ChunkMeta {
+    priv num_values: u64,
+    priv nulls: u64,
+    priv uncompressed: u64,
+    priv compressed: u64,
+    priv data_page_offset: u64,
+}
+
+/// Footer facts about one written row group.
+@derive(Eq, Show)
+priv struct RowGroupMeta {
+    priv chunks: Vec<ChunkMeta>,
+    priv num_rows: u64,
+    priv file_offset: u64,
+}
+
+/// An in-progress Parquet file.
+pub struct FileWriter {
+    priv out: std.bytes.Bytes,
+    priv specs: Vec<LeafSpec>,
+    priv codec: CompressionCodec,
+    priv row_groups: Vec<RowGroupMeta>,
+    priv num_rows: u64,
+    /// Scratch: one page's uncompressed body, its compressed form, its header.
+    priv page: std.bytes.Bytes,
+    priv comp: std.bytes.Bytes,
+    priv hdr: ThriftWriter,
+    priv table: Vec<u16>,
+}
+
+/// Start a file with columns `specs`, compressing pages with `codec` (`Uncompressed` or `Snappy`).
+pub fn FileWriter.new(move specs: Vec<LeafSpec>, codec: CompressionCodec) -> FileWriter fails { bts.BtsError } {
+    if codec != .Uncompressed && codec != .Snappy {
+        fail bts.BtsError.Unsupported { msg: "Parquet output supports UNCOMPRESSED and SNAPPY, not ${codec_name(codec)}" }
+    }
+    let out = std.bytes.Bytes.with_capacity(1u64 << 16)
+    out.push_str("PAR1")
+    FileWriter {
+        out: move out,
+        specs: move specs,
+        codec: codec,
+        row_groups: Vec.new(),
+        num_rows: 0,
+        page: std.bytes.Bytes.new(),
+        comp: std.bytes.Bytes.new(),
+        hdr: ThriftWriter.new(),
+        table: Vec.new(),
+    }
+}
+
+/// Write rows `[start, start + len)` of `cols` (one per spec, in order, each at least
+/// `start + len` rows long) as one row group. `len == 0` writes nothing.
+pub fn FileWriter.write_row_group(mut w: FileWriter, cols: [bts.Column], start: u64, len: u64) fails { bts.BtsError } {
+    if cols.len() != w.specs.len() {
+        fail bts.BtsError.Invalid { msg: "Parquet writer got ${cols.len()} columns for ${w.specs.len()} schema columns" }
+    }
+    if len == 0 {
+        return
+    }
+    let rg_offset: u64 = w.out.len()
+    let chunks: Vec<ChunkMeta> = Vec.with_capacity(cols.len())
+    for ci in 0..cols.len() {
+        let c = cols[ci]
+        if c.len() < start + len {
+            fail bts.BtsError.Invalid { msg: "column '${c.name}' has ${c.len()} rows, need ${start + len}" }
+        }
+        let kind: LeafKind = w.specs[ci].kind
+        chunks.push(write_chunk(mut w, c, kind, start, start + len)?)
+    }
+    w.row_groups.push(RowGroupMeta { chunks: move chunks, num_rows: len, file_offset: rg_offset })
+    w.num_rows += len
+}
+
+/// Write the footer and return the complete file.
+pub fn FileWriter.finish(move w: FileWriter, created_by: str) -> std.bytes.Bytes {
+    let m = ThriftWriter.new()
+    encode_file_metadata(mut m, w, created_by)
+    let meta_len: u64 = m.buf.len()
+    let FileWriter { out, .. } = move w
+    out.push_bytes(m.buf.view_of())
+    out.push_u32_le(meta_len.to_u32())
+    out.push_str("PAR1")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pages
+// ---------------------------------------------------------------------------------------------
+
+/// End row of the page starting at `row` (sized by encoded bytes, capped at `end`).
+priv fn page_end(c: bts.Column, row: u64, end: u64) -> u64 {
+    let room: u64 = end - row
+    let max_rows: u64 = if room < PAGE_MAX_ROWS { room } else { PAGE_MAX_ROWS }
+    match c.data {
+        .Utf8 { s } => {
+            let bytes: u64 = 0
+            let k: u64 = 0
+            while k < max_rows && bytes < PAGE_TARGET_BYTES {
+                bytes += 4 + s.offsets[row + k + 1] - s.offsets[row + k]
+                k += 1
+            }
+            row + k
+        },
+        .Bool { .. } => row + max_rows,
+        .Int64 { .. } | .Float64 { .. } | .Timestamp { .. } => {
+            let per: u64 = PAGE_TARGET_BYTES / 8
+            row + (if max_rows < per { max_rows } else { per })
+        },
+    }
+}
+
+@inline
+priv fn valid_at(validity: Option<bts.NullBitmap>, i: u64) -> bool {
+    match validity {
+        .Some(bm) => bm.is_valid(i),
+        .None => true,
+    }
+}
+
+/// Length (capped at `cap`) of the run of equal validity flags starting at row `i < end`.
+priv fn flag_run(bm: bts.NullBitmap, i: u64, end: u64, cap: u64) -> u64 {
+    let v: bool = bm.is_valid(i)
+    let r: u64 = 1
+    while r < cap && i + r < end && bm.is_valid(i + r) == v {
+        r += 1
+    }
+    r
+}
+
+/// Append the RLE/bit-packed hybrid (bit width 1) definition levels of rows `[a, b)`; returns
+/// the number of nulls.
+priv fn encode_def_levels(validity: Option<bts.NullBitmap>, a: u64, b: u64, mut page: std.bytes.Bytes) -> u64 {
+    let bm: bts.NullBitmap = match validity {
+        .Some(m) => m,
+        .None => {
+            put_uvarint(mut page, (b - a) << 1)
+            page.push_byte(1u8)
+            return 0
+        },
+    }
+    let nulls: u64 = 0
+    let i: u64 = a
+    while i < b {
+        let r: u64 = flag_run(bm, i, b, std.u64.MAX)
+        if r >= 16 {
+            let v: bool = bm.is_valid(i)
+            put_uvarint(mut page, r << 1)
+            page.push_byte(if v { 1u8 } else { 0u8 })
+            if !v {
+                nulls += r
+            }
+            i += r
+            continue
+        }
+        // Bit-pack groups of 8 until a long run starts on a group boundary (or the page ends).
+        let g0: u64 = i
+        let groups: u64 = 0
+        loop {
+            groups += 1
+            i += 8
+            if i >= b || flag_run(bm, i, b, 16) >= 16 {
+                break
+            }
+        }
+        put_uvarint(mut page, (groups << 1) | 1)
+        for g in 0..groups {
+            let byte: u8 = 0u8
+            for k in 0u64..8 {
+                let row: u64 = g0 + g * 8 + k
+                if row < b {
+                    if bm.is_valid(row) {
+                        byte = byte | (1u8 << k.to_u8())
+                    } else {
+                        nulls += 1
+                    }
+                }
+            }
+            page.push_byte(byte)
+        }
+        if i > b {
+            i = b
+        }
+    }
+    nulls
+}
+
+/// Encode rows `[a, b)` of `c` as an uncompressed V1 data page body into `page` (definition
+/// levels, then PLAIN values); returns the null count.
+priv fn encode_page(c: bts.Column, kind: LeafKind, a: u64, b: u64, mut page: std.bytes.Bytes) -> u64 fails { bts.BtsError } {
+    page.clear()
+    page.push_u32_le(0u32)
+    let nulls: u64 = encode_def_levels(c.validity, a, b, mut page)
+    page.put_u32_le(0, (page.len() - 4).to_u32())
+    let has_nulls: bool = c.validity.is_some()
+    match c.data {
+        .Int64 { v } => push_i64_values(v, c.validity, a, b, 1, c.name, mut page)?,
+        .Timestamp { v, .. } => {
+            let scale: i64 = if kind is .Timestamp { scale, .. } { scale } else { 1 }
+            push_i64_values(v, c.validity, a, b, scale, c.name, mut page)?
+        },
+        .Float64 { v } => {
+            for i in a..b {
+                if !has_nulls || valid_at(c.validity, i) {
+                    page.push_u64_le(v[i].to_bits())
+                }
+            }
+        },
+        .Utf8 { s } => {
+            for i in a..b {
+                if !has_nulls || valid_at(c.validity, i) {
+                    let lo: u64 = s.offsets[i]
+                    let hi: u64 = s.offsets[i + 1]
+                    if hi - lo > 2_147_483_647 {
+                        fail bts.BtsError.Unsupported { msg: "column '${c.name}' row $i: string of ${hi - lo} bytes is too long for Parquet" }
+                    }
+                    page.push_u32_le((hi - lo).to_u32())
+                    page.push_bytes(s.bytes[lo..hi])
+                }
+            }
+        },
+        .Bool { v } => {
+            let acc: u8 = 0u8
+            let k: u8 = 0u8
+            for i in a..b {
+                if !has_nulls || valid_at(c.validity, i) {
+                    if v[i] {
+                        acc = acc | (1u8 << k)
+                    }
+                    k += 1u8
+                    if k == 8u8 {
+                        page.push_byte(acc)
+                        acc = 0u8
+                        k = 0u8
+                    }
+                }
+            }
+            if k > 0u8 {
+                page.push_byte(acc)
+            }
+        },
+    }
+    nulls
+}
+
+priv fn push_i64_values(v: [i64], validity: Option<bts.NullBitmap>, a: u64, b: u64, scale: i64, name: str, mut page: std.bytes.Bytes) fails { bts.BtsError } {
+    let has_nulls: bool = validity.is_some()
+    if scale == 1 {
+        for i in a..b {
+            if !has_nulls || valid_at(validity, i) {
+                page.push_u64_le(v[i].to_u64())
+            }
+        }
+        return
+    }
+    for i in a..b {
+        if !has_nulls || valid_at(validity, i) {
+            let x: i64 = std.i64.checked_mul(v[i], scale) catch {
+                _ => fail bts.BtsError.Invalid { msg: "column '$name': value ${v[i]} at row $i overflows i64 when scaled by $scale for Parquet" },
+            }
+            page.push_u64_le(x.to_u64())
+        }
+    }
+}
+
+/// Write rows `[a, b)` of `c` as one column chunk; returns its footer facts.
+priv fn write_chunk(mut w: FileWriter, c: bts.Column, kind: LeafKind, a: u64, b: u64) -> ChunkMeta fails { bts.BtsError } {
+    let first: u64 = w.out.len()
+    let uncompressed: u64 = 0
+    let compressed: u64 = 0
+    let nulls: u64 = 0
+    let row: u64 = a
+    while row < b {
+        let pe: u64 = page_end(c, row, b)
+        nulls += encode_page(c, kind, row, pe, mut w.page)?
+        let raw_len: u64 = w.page.len()
+        let snappy: bool = w.codec == .Snappy
+        if snappy {
+            w.comp.clear()
+            snappy_compress(w.page.view_of(), mut w.comp, mut w.table)
+        }
+        let body_len: u64 = if snappy { w.comp.len() } else { raw_len }
+        if raw_len > 2_147_483_647 || body_len > 2_147_483_647 {
+            fail bts.BtsError.Unsupported { msg: "column '${c.name}': a Parquet page would exceed 2 GiB" }
+        }
+        // PageHeader { type: DATA_PAGE, sizes, data_page_header { num_values, PLAIN, RLE, RLE } }
+        w.hdr.reset()
+        w.hdr.i32_field(1, 0)
+        w.hdr.i32_field(2, raw_len.to_i32())
+        w.hdr.i32_field(3, body_len.to_i32())
+        w.hdr.struct_begin(5)
+        w.hdr.i32_field(1, (pe - row).to_i32())
+        w.hdr.i32_field(2, encoding_code(.Plain))
+        w.hdr.i32_field(3, encoding_code(.Rle))
+        w.hdr.i32_field(4, encoding_code(.Rle))
+        w.hdr.struct_end()
+        w.hdr.stop()
+        let hl: u64 = w.hdr.buf.len()
+        w.out.push_bytes(w.hdr.buf.view_of())
+        if snappy {
+            w.out.push_bytes(w.comp.view_of())
+        } else {
+            w.out.push_bytes(w.page.view_of())
+        }
+        uncompressed += hl + raw_len
+        compressed += hl + body_len
+        row = pe
+    }
+    ChunkMeta { num_values: b - a, nulls: nulls, uncompressed: uncompressed, compressed: compressed, data_page_offset: first }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Footer
+// ---------------------------------------------------------------------------------------------
+
+/// `SchemaElement` of one leaf column (always `OPTIONAL`).
+priv fn encode_schema_leaf(mut m: ThriftWriter, s: LeafSpec) {
+    m.list_struct_begin()
+    m.i32_field(1, physical_type_code(s.kind.physical()))
+    m.i32_field(3, 1)
+    m.binary_field(4, s.name)
+    match s.kind {
+        .Utf8 => {
+            m.i32_field(6, 0)
+            m.struct_begin(10)
+            m.struct_begin(1)
+            m.struct_end()
+            m.struct_end()
+        },
+        .Timestamp { unit, .. } => {
+            m.struct_begin(10)
+            m.struct_begin(8)
+            m.bool_field(1, false)
+            m.struct_begin(2)
+            let uid: i16 = match unit {
+                .Millis => 1,
+                .Micros => 2,
+                .Nanos | .Unknown => 3,
+            }
+            m.struct_begin(uid)
+            m.struct_end()
+            m.struct_end()
+            m.struct_end()
+            m.struct_end()
+        },
+        .Int64 | .Double | .Bool => {},
+    }
+    m.struct_end()
+}
+
+priv fn encode_file_metadata(mut m: ThriftWriter, w: FileWriter, created_by: str) {
+    m.i32_field(1, 1)
+    m.list_begin(2, CT_STRUCT, w.specs.len() + 1)
+    m.list_struct_begin()
+    m.binary_field(4, "schema")
+    m.i32_field(5, w.specs.len().to_i32())
+    m.struct_end()
+    for s in w.specs {
+        encode_schema_leaf(mut m, s)
+    }
+    m.i64_field(3, w.num_rows.to_i64())
+    m.list_begin(4, CT_STRUCT, w.row_groups.len())
+    for rg in w.row_groups {
+        let total_uncomp: u64 = 0
+        let total_comp: u64 = 0
+        for ch in rg.chunks {
+            total_uncomp += ch.uncompressed
+            total_comp += ch.compressed
+        }
+        m.list_struct_begin()
+        m.list_begin(1, CT_STRUCT, rg.chunks.len())
+        for ci in 0..rg.chunks.len() {
+            let ch: ChunkMeta = rg.chunks[ci]
+            let spec = w.specs[ci]
+            m.list_struct_begin()
+            m.i64_field(2, ch.data_page_offset.to_i64())
+            m.struct_begin(3)
+            m.i32_field(1, physical_type_code(spec.kind.physical()))
+            m.list_begin(2, CT_I32, 2)
+            m.list_i32(encoding_code(.Plain))
+            m.list_i32(encoding_code(.Rle))
+            m.list_begin(3, CT_BINARY, 1)
+            m.list_binary(spec.name)
+            m.i32_field(4, codec_code(w.codec))
+            m.i64_field(5, ch.num_values.to_i64())
+            m.i64_field(6, ch.uncompressed.to_i64())
+            m.i64_field(7, ch.compressed.to_i64())
+            m.i64_field(9, ch.data_page_offset.to_i64())
+            m.struct_begin(12)
+            m.i64_field(3, ch.nulls.to_i64())
+            m.struct_end()
+            m.struct_end()
+            m.struct_end()
+        }
+        m.i64_field(2, total_uncomp.to_i64())
+        m.i64_field(3, rg.num_rows.to_i64())
+        m.i64_field(5, rg.file_offset.to_i64())
+        m.i64_field(6, total_comp.to_i64())
+        m.struct_end()
+    }
+    m.binary_field(6, created_by)
+    m.stop()
+}
