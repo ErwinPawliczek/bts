@@ -125,7 +125,7 @@ pub fn bucket_par(move t: Table, opts: BucketOptions) -> Table needs { std.tasks
         let _ = t.col(s.col)?
     }
     let keys: Vec<str> = key_names(opts.by)?
-    let (sorted, grouping) = order_by_time(move t, opts.ts, keys, opts.sort)?
+    let (sorted, grouping) = order_by_time_par(move t, opts.ts, keys, opts.sort, opts.threads)?
     t = move sorted
     let kgroups: u64 = match grouping {
         .Some(gr) => gr.index.len(),

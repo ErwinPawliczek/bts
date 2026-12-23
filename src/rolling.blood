@@ -763,10 +763,10 @@ pub fn rolling_par(move t: Table, opts: RollingOptions) -> Table needs { std.tas
     let grouping: Option<MultiGrouping> = .None
     if opts.ts.is_empty() {
         if !keys.is_empty() {
-            grouping = .Some(MultiKeyIndex.build(t, keys, true)?)
+            grouping = .Some(MultiKeyIndex.build_par(t, keys, true, opts.threads)?)
         }
     } else {
-        let (sorted, gr) = order_by_time(move t, opts.ts, keys, opts.sort)?
+        let (sorted, gr) = order_by_time_par(move t, opts.ts, keys, opts.sort, opts.threads)?
         t = move sorted
         grouping = move gr
     }

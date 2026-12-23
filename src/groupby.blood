@@ -649,7 +649,7 @@ pub fn group_by_par(t: Table, opts: GroupByOptions) -> Table needs { std.tasks.T
     for s in specs {
         let _ = t.col(s.col)?
     }
-    let gr = MultiKeyIndex.build(t, keys, true)?
+    let gr = MultiKeyIndex.build_par(t, keys, true, opts.threads)?
     let order: Vec<u32> = gr.index.sorted_groups(t)?
     let out = Table.new()
     for kc in move gr.index.key_columns(t, order)? {

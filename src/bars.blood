@@ -395,7 +395,7 @@ pub fn bars_par(move t: Table, opts: BarsOptions) -> Table needs { std.tasks.Tas
     let _ = time_values(t.col(opts.ts)?)?
     let w: i64 = parse_every(opts.every, ts_type)?
     let keys: Vec<str> = key_names(opts.by)?
-    let (sorted, grouping) = order_by_time(move t, opts.ts, keys, opts.sort)?
+    let (sorted, grouping) = order_by_time_par(move t, opts.ts, keys, opts.sort, opts.threads)?
     t = move sorted
     let px: Vec<f64> = numeric_as_f64(t.col(opts.price)?)?
     let kind: VolKind = .NoVolume

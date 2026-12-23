@@ -185,6 +185,34 @@ pub fn order_by_time(move t: Table, ts: str, keys: [str], sort: bool) -> (Table,
     (t, grouping)
 }
 
+/// Parallel variant of [[order_by_time]] using `threads` workers for key indexing.
+pub fn order_by_time_par(move t: Table, ts: str, keys: [str], sort: bool, threads: u64) -> (Table, Option<MultiGrouping>) needs { std.tasks.Tasks } fails { BtsError } {
+    if threads <= 1 || keys.is_empty() {
+        return order_by_time(move t, ts, keys, sort)?
+    }
+    let no_groups: Vec<u32> = []
+    let grouping: Option<MultiGrouping> = .Some(MultiKeyIndex.build_par(t, keys, true, threads)?)
+    let bad: Option<u64> = {
+        let c = t.col(ts)?
+        match grouping {
+            .Some(gr) => first_unsorted_in_groups(time_values(c)?.view_of(), c.validity, gr.gids, gr.index.len()),
+            .None => first_unsorted(time_values(c)?.view_of(), c.validity),
+        }
+    }
+    if bad is .Some(row) {
+        if !sort {
+            let e: BtsError = match grouping {
+                .Some(gr) => unsorted_error("input", t.col(ts)?, row, gr.gids, gr.index.describe(t, gr.gids[row])?),
+                .None => unsorted_error("input", t.col(ts)?, row, no_groups, ""),
+            }
+            fail e
+        }
+        t = Table.sorted_by_time(move t, ts)?
+        grouping = .Some(MultiKeyIndex.build_par(t, keys, true, threads)?)
+    }
+    (t, grouping)
+}
+
 /// Stable ascending argsort of `v`: non-null rows by value (ties keep input order), then null
 /// rows in input order. LSD radix sort over 8-bit digits, skipping digits every key shares.
 pub fn sort_permutation(v: [i64], validity: Option<NullBitmap>) -> Vec<u64> {

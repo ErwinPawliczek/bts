@@ -775,7 +775,7 @@ pub fn asof_join_par(move left: Table, move right: Table, opts: AsofOptions) -> 
             .Forward | .Nearest => asof_indices_directed(time_values(lc)?.view_of(), lc.validity, no_keys, time_values(rc)?.view_of(), rc.validity, no_keys, 1, opts.direction),
         }
     } else {
-        let rg = MultiKeyIndex.build(right, keys, false)?
+        let rg = MultiKeyIndex.build_par(right, keys, false, opts.threads)?
         let groups: u64 = rg.index.len()
         let rbad: Option<u64> = unsorted_row_in_groups(right, right_on, rg.gids, groups)?
         if rbad is .Some(row) {
@@ -784,9 +784,9 @@ pub fn asof_join_par(move left: Table, move right: Table, opts: AsofOptions) -> 
                 fail unsorted_error("right", right.col(right_on)?, row, rg.gids, key)
             }
             right = Table.sorted_by_time(move right, right_on)?
-            rg = MultiKeyIndex.build(right, keys, false)?
+            rg = MultiKeyIndex.build_par(right, keys, false, opts.threads)?
         }
-        let lg: Vec<u32> = rg.index.probe(right, left)?
+        let lg: Vec<u32> = rg.index.probe_par(right, left, opts.threads)?
         let lbad: Option<u64> = unsorted_row_in_groups(left, opts.on, lg, groups)?
         if lbad is .Some(row) {
             if !opts.sort {
@@ -794,7 +794,7 @@ pub fn asof_join_par(move left: Table, move right: Table, opts: AsofOptions) -> 
                 fail unsorted_error("left", left.col(opts.on)?, row, lg, key)
             }
             left = Table.sorted_by_time(move left, opts.on)?
-            lg = rg.index.probe(right, left)?
+            lg = rg.index.probe_par(right, left, opts.threads)?
         }
         let lc = left.col(opts.on)?
         let rc = right.col(right_on)?
