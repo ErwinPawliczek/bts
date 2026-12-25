@@ -1,7 +1,7 @@
 # bts — Blood Time-Series analytics
 
 `bts` is a columnar time-series analytics library and CLI written in
-[Blood](https://github.com/anomalyco/blood) 0.0.19. Stage 1 provides the data model, a pure-Blood
+[Blood](https://github.com/anomalyco/blood) 0.0.23. Stage 1 provides the data model, a pure-Blood
 Parquet column loader, a fast CSV reader/writer, and an aligned terminal table printer. Stage 2 adds
 the time-series operations: backward as-of join, OHLCV time bars, rolling windows, and hash group-by.
 Stage 3 adds a labelled synthetic data generator and a reproducible benchmark suite against DuckDB,
@@ -11,7 +11,7 @@ checked Parquet `UINT64`, as-of joins across mixed timestamp units, CSV from std
 
 ## Build
 
-Requirements: Blood 0.0.19 and Clang 16+ (Blood links native binaries with Clang). The tests and
+Requirements: Blood 0.0.23 and Clang 16+ (Blood links native binaries with Clang). The tests and
 benchmarks also need Python 3 with `duckdb`, `polars`, `pyarrow`, and `numpy`.
 
 ```sh
@@ -27,7 +27,7 @@ python tests/test_ops_diff.py                # randomized op differential tests 
 Which `blood` gets used: the Python scripts (`tests/*.py`, `bench/run_bench.py`) take `$BLOOD`
 when it is set (`BLOOD=/path/to/blood python tests/test_io.py`), else `./.toolchain/bin/blood`
 when that file exists, else `blood` from `PATH`. In the development checkout the compiler is pinned
-in `./.toolchain/bin/blood` (Blood 0.0.19 #5e13f0cd) and the Python packages are in `./.venv`, so
+in `./.toolchain/bin/blood` (Blood 0.0.23 #304e45c1) and the Python packages are in `./.venv`, so
 the commands there are `./.toolchain/bin/blood ...` and `./.venv/bin/python ...`. Neither
 directory is committed, so a fresh clone uses `blood` on `PATH` or `$BLOOD`.
 
@@ -57,7 +57,7 @@ deps: [Dep { name: "bts", source: .Git { url: "https://github.com/<owner>/bts", 
 
 If you edit `caps` in `package.blood` by hand, run `blood pkg lock` afterwards so `package.lock`
 records `caps: [.Scheduler]` too. Without the grant, `blood check` refuses the parallel `bts`
-functions that need `std.tasks.Tasks`. Verified on Blood 0.0.19: a fresh consumer package that
+functions that need `std.tasks.Tasks`. Verified on Blood 0.0.23 (and previously 0.0.19): a fresh consumer package that
 fetched `bts` with `blood pkg add` and granted only `caps: [.Scheduler]` passes both
 `blood check` and `blood run`.
 
@@ -555,7 +555,7 @@ It writes `bench/results/raw_file_to_answer.csv`, `raw_inmem.csv`, `summary.csv`
 (commit `4ec2af7`).
 
 **Setup.** Intel Xeon Gold 6244 (2 sockets × 8 cores, HT, 2 NUMA nodes), 246 GB RAM, Linux 7.0.
-Blood 0.0.19 (`#5e13f0cd`), `bts` 0.3.0, DuckDB 2.0.1, Polars 2.2.0, PyArrow 27.0.0, Python 3.12,
+Blood 0.0.19 (`#5e13f0cd`; the benchmark tables below were measured on 0.0.19, and `bts` 0.3.0 has since been re-verified on Blood 0.0.23 `#304e45c1`), `bts` 0.3.0, DuckDB 2.0.1, Polars 2.2.0, PyArrow 27.0.0, Python 3.12,
 `clang++` 21.1.8. All runs are pinned with `numactl --membind=0` to idle physical cores on NUMA
 node 0: `taskset -c 7` for 1T and `taskset -c 0-7` for 8T. Each cell runs 1 untimed warmup
 (warm OS page cache) followed by 3 timed runs, writing real output files to `/tmp/` (tmpfs — not

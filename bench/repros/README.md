@@ -40,7 +40,10 @@ taskset -c 7 /tmp/repro2_cpp
 ### Measured (Xeon Gold 6244, `taskset -c 7`, median of 3)
 | Variant | Median | Range | Ratio vs C++ |
 |---|---:|---:|---:|
-| Blood (`accs[g].field`) | **45 ms** | 43–46 ms | **1.50×** |
-| `clang++ -O3 -march=native` (`Acc& a = accs[g]`) | **30 ms** | 30–31 ms | 1.00× |
+| Blood 0.0.23 (`accs[g].field`) | **53 ms** | 53–53 ms | **1.71×** |
+| Blood 0.0.19 (`accs[g].field`, same session) | **44 ms** | 44–45 ms | **1.42×** |
+| `clang++ -O3 -march=native` (`Acc& a = accs[g]`) | **31 ms** | 31–31 ms | 1.00× |
 
-Without a mutable element reference or CSE across repeated `accs[g]` indexing, LLVM sees repeated bounds checks and `Vec` data-pointer reloads on each field access, costing **1.50×** on hot group-by / bar accumulation loops.
+Re-measured on Blood 0.0.23 (2026-12-25). The original Blood 0.0.19 measurement was **45 ms** vs **30 ms** = **1.50×**. On 0.0.23 the gap still reproduces and is wider: Blood is ~20% slower than its own 0.0.19 build of the same source.
+
+Without a mutable element reference or CSE across repeated `accs[g]` indexing, LLVM sees repeated bounds checks and `Vec` data-pointer reloads on each field access, costing **1.71×** on Blood 0.0.23 (1.50× on 0.0.19) on hot group-by / bar accumulation loops.
