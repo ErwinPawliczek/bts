@@ -19,4 +19,4 @@
 [20:10:53] 20m bars     csv     polars 1T  verify: exact
 [20:11:48] 20m bars     csv     polars 1T  median 18.643s  min 18.614  max 18.675
 [20:11:49] load average after: 2.91 / 4.34 / 4.05
-[20:11:49] done: 124 summary rows, 0 failed verification; see /home/shmiggy/projects/blood-analytics/bench/results/summary.md
+[20:11:49] done: 124 summary rows, 0 failed verification; see bench/results/summary.md

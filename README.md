@@ -17,11 +17,11 @@ benchmarks also need Python 3 with `duckdb`, `polars`, `pyarrow`, and `numpy`.
 ```sh
 blood check                                  # type/ownership check (workspace: bts + bench/inmem/blood)
 blood lint                                   # 0 findings (also clean under `blood lint --dead`)
-blood test                                   # native unit tests (103)
+blood test                                   # native unit tests (143)
 blood build bts.main --release -o bts        # the CLI binary ./bts
 python tests/test_io.py                      # I/O differential tests (23; builds bts if stale)
 python tests/test_ops_diff.py                # randomized op differential tests vs DuckDB/Polars
-                                             #   (10 groups, 352 cases; --seeds N for more)
+                                             #   (16 suites, 824 cases; --seeds N for more)
 ```
 
 Which `blood` gets used: the Python scripts (`tests/*.py`, `bench/run_bench.py`) take `$BLOOD`
@@ -729,3 +729,9 @@ bench/data/, bench/bin/, bench/tmp/, data/   generated data, binaries, scratch (
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the file-by-file list, changes, and the full
 license text. The Parquet writer (`src/pq/writer.blood`, `thrift_write.blood`,
 `snappy_compress.blood`) is original `bts` code; Blood's `pkg/snappy` is not used.
+
+## License
+
+`bts` is licensed under the MIT License; see [LICENSE](LICENSE). Code adapted from Blood's
+`pkg/parquet` remains under its upstream MIT license (Copyright (c) 2026 Anomaly); see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
