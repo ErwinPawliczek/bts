@@ -1,0 +1,16 @@
+[
+  {
+    "engine": "duckdb",
+    "median_s": 0.1328,
+    "min_s": 0.1319,
+    "max_s": 0.1342,
+    "peak_rss_mb": 68.4
+  },
+  {
+    "engine": "polars",
+    "median_s": 0.1493,
+    "min_s": 0.148,
+    "max_s": 0.1495,
+    "peak_rss_mb": 57.3
+  }
+]

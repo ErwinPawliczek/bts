@@ -1,10 +1,10 @@
 {
-  "date": "2026-12-23 10:01:31 CST",
-  "git_head": "4ec2af7",
+  "date": "2026-12-25 13:13:35 CST",
+  "git_head": "1d96de5",
   "cpu": "Intel(R) Xeon(R) Gold 6244 CPU @ 3.60GHz (NUMA-0: 8 physical cores 0-7)",
   "pin_1t": "numactl --membind=0 taskset -c 7",
   "pin_8t": "numactl --membind=0 taskset -c 0-7",
-  "blood": "blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)",
+  "blood": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
   "clang": "Ubuntu clang version 21.1.8 (6ubuntu1)",
   "duckdb": "2.0.1",
   "polars": "2.2.0",
@@ -16,17 +16,17 @@
   "startup": [
     {
       "engine": "duckdb",
-      "median_s": 0.1283,
-      "min_s": 0.1281,
-      "max_s": 0.1287,
-      "peak_rss_mb": 80.3
+      "median_s": 0.1328,
+      "min_s": 0.1319,
+      "max_s": 0.1342,
+      "peak_rss_mb": 68.4
     },
     {
       "engine": "polars",
-      "median_s": 0.147,
-      "min_s": 0.1466,
-      "max_s": 0.1477,
-      "peak_rss_mb": 57.5
+      "median_s": 0.1493,
+      "min_s": 0.148,
+      "max_s": 0.1495,
+      "peak_rss_mb": 57.3
     }
   ]
 }
