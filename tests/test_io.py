@@ -1015,7 +1015,8 @@ def csv_output_reads_back_in_pyarrow(ctx):
 # ------------------------------------------------------------------------------------------------
 
 def ensure_built(no_build):
-    srcs = list((ROOT / "src").rglob("*.blood")) + [ROOT / "package.blood"]
+    srcs = list((ROOT / "src").rglob("*.blood")) + list((ROOT / "cli").rglob("*.blood"))
+    srcs += [ROOT / "package.blood", ROOT / "cli" / "package.blood"]
     srcs += [p for p in [ROOT / "workspace.blood"] if p.exists()]
     newest = max(p.stat().st_mtime for p in srcs)
     if BTS.exists() and (no_build or BTS.stat().st_mtime >= newest):

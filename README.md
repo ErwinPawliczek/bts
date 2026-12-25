@@ -15,7 +15,7 @@ Requirements: Blood 0.0.19 and Clang 16+ (Blood links native binaries with Clang
 benchmarks also need Python 3 with `duckdb`, `polars`, `pyarrow`, and `numpy`.
 
 ```sh
-blood check                                  # type/ownership check (workspace: bts + bench/inmem/blood)
+blood check                                  # type/ownership check (workspace: bts + cli + bench/inmem/blood)
 blood lint                                   # 0 findings (also clean under `blood lint --dead`)
 blood test                                   # native unit tests (143)
 blood build bts.main --release -o bts        # the CLI binary ./bts
@@ -31,8 +31,12 @@ in `./.toolchain/bin/blood` (Blood 0.0.19 #5e13f0cd) and the Python packages are
 the commands there are `./.toolchain/bin/blood ...` and `./.venv/bin/python ...`. Neither
 directory is committed, so a fresh clone uses `blood` on `PATH` or `$BLOOD`.
 
-`workspace.blood` groups the root package `bts` with `bench/inmem/blood` (the in-memory benchmark,
-which depends on `bts` by path). Name the entry point (`bts.main`) when building from the root.
+`workspace.blood` groups the root library package `bts` (pure library code, no `main()`) with `cli`
+(package `bts_cli`, the `bts` command-line binary, which depends on `bts` by path `..`) and
+`bench/inmem/blood` (the in-memory benchmark, which depends on `bts` by path). The CLI entry point is
+`bts.main`, so `blood build bts.main --release -o bts` from the root builds `./bts`. Because the root
+package is library-only, other Blood packages can depend on `bts` directly without granting it any
+host capabilities.
 
 ## Sample data
 
@@ -693,9 +697,11 @@ are in `bench/repros/`.
 ## Layout
 
 ```
-workspace.blood        workspace: the root package `bts` + bench/inmem/blood
-package.blood          package `bts`, entry `bts.main`
-src/main.blood         CLI (info, head, asof, bars, bucket, rolling, groupby)
+workspace.blood        workspace: the root library `bts` + cli + bench/inmem/blood
+package.blood          library package `bts` (no entry point)
+cli/package.blood      package `bts_cli`, entry `bts.main`, depends on `bts` by path `..`
+cli/src/main.blood     CLI (info, head, asof, bars, bucket, rolling, groupby)
+cli/src/cli_tests.blood  CLI argument-parsing tests
 src/keys.blood         KeyIndex / MultiKeyIndex: hash interning of single and composite keys
 src/reorder.blood      order checks, stable radix argsort, Column/Table gathers
 src/asof.blood         as-of join (backward, forward, nearest; tolerance)
