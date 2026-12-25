@@ -941,7 +941,7 @@ priv fn cmd_asof(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } f
             asof_parquet_par(
                 lbuf.view_of(), input_label(a.operands[0]),
                 rbuf.view_of(), input_label(a.operands[1]),
-                lload, rload, opts.clone(),
+                lload, rload, opts,
             )?
         } else {
             .None
