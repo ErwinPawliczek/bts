@@ -35,8 +35,31 @@ directory is committed, so a fresh clone uses `blood` on `PATH` or `$BLOOD`.
 (package `bts_cli`, the `bts` command-line binary, which depends on `bts` by path `..`) and
 `bench/inmem/blood` (the in-memory benchmark, which depends on `bts` by path). The CLI entry point is
 `bts.main`, so `blood build bts.main --release -o bts` from the root builds `./bts`. Because the root
-package is library-only, other Blood packages can depend on `bts` directly without granting it any
-host capabilities.
+package is library-only, other Blood packages can depend on `bts` directly (see
+[Install as a library](#install-as-a-library)).
+
+## Install as a library
+
+Once `v0.3.0` is tagged, add `bts` to a Blood package from its Git repository:
+
+```sh
+blood pkg add github:<owner>/bts@v0.3.0 --caps Scheduler
+```
+
+Library consumers must grant `bts` exactly one capability, `caps: [.Scheduler]`, which lets its
+parallel kernels use Blood's `std.tasks.Tasks` thread pool. `bts` needs **no** filesystem, network,
+process, or environment capabilities (`.Fs`, `.Net`, `.Process`, `.Env`): it works on bytes and
+tables in memory, and the caller reads and writes files itself. The resulting `package.blood` entry looks like this:
+
+```blood
+deps: [Dep { name: "bts", source: .Git { url: "https://github.com/<owner>/bts", tag: "v0.3.0" }, caps: [.Scheduler] }]
+```
+
+If you edit `caps` in `package.blood` by hand, run `blood pkg lock` afterwards so `package.lock`
+records `caps: [.Scheduler]` too. Without the grant, `blood check` refuses the parallel `bts`
+functions that need `std.tasks.Tasks`. Verified on Blood 0.0.19: a fresh consumer package that
+fetched `bts` with `blood pkg add` and granted only `caps: [.Scheduler]` passes both
+`blood check` and `blood run`.
 
 ## Sample data
 
