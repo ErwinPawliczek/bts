@@ -1,6 +1,6 @@
 Package {
     name: "bts_cli"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "src"
     entry: "bts.main"
     deps: [Dep { name: "bts", source: .Path { path: ".." } }]

@@ -1,7 +1,7 @@
 # bts — Blood Time-Series analytics
 
 `bts` is a columnar time-series analytics library and CLI written in
-[Blood](https://github.com/anomalyco/blood) 0.0.23. Stage 1 provides the data model, a pure-Blood
+[Blood](https://github.com/anomalyco/blood) 0.0.25. Stage 1 provides the data model, a pure-Blood
 Parquet column loader, a fast CSV reader/writer, and an aligned terminal table printer. Stage 2 adds
 the time-series operations: backward as-of join, OHLCV time bars, rolling windows, and hash group-by.
 Stage 3 adds a labelled synthetic data generator and a reproducible benchmark suite against DuckDB,
@@ -11,7 +11,7 @@ checked Parquet `UINT64`, as-of joins across mixed timestamp units, CSV from std
 
 ## Build
 
-Requirements: Blood 0.0.23 and Clang 16+ (Blood links native binaries with Clang). The tests and
+Requirements: Blood 0.0.25 and Clang 16+ (Blood links native binaries with Clang). The tests and
 benchmarks also need Python 3 with `duckdb`, `polars`, `pyarrow`, and `numpy`.
 
 ```sh
@@ -27,7 +27,7 @@ python tests/test_ops_diff.py                # randomized op differential tests 
 Which `blood` gets used: the Python scripts (`tests/*.py`, `bench/run_bench.py`) take `$BLOOD`
 when it is set (`BLOOD=/path/to/blood python tests/test_io.py`), else `./.toolchain/bin/blood`
 when that file exists, else `blood` from `PATH`. In the development checkout the compiler is pinned
-in `./.toolchain/bin/blood` (Blood 0.0.23 #304e45c1) and the Python packages are in `./.venv`, so
+in `./.toolchain/bin/blood` (Blood 0.0.25, store vintage `#e480e909`) and the Python packages are in `./.venv`, so
 the commands there are `./.toolchain/bin/blood ...` and `./.venv/bin/python ...`. Neither
 directory is committed, so a fresh clone uses `blood` on `PATH` or `$BLOOD`.
 
@@ -40,10 +40,10 @@ package is library-only, other Blood packages can depend on `bts` directly (see
 
 ## Install as a library
 
-Once `v0.3.0` is tagged, add `bts` to a Blood package from its Git repository:
+Once `v0.3.1` is tagged, add `bts` to a Blood package from its Git repository:
 
 ```sh
-blood pkg add github:ErwinPawliczek/bts@v0.3.0 --caps Scheduler
+blood pkg add github:ErwinPawliczek/bts@v0.3.1 --caps Scheduler
 ```
 
 Library consumers must grant `bts` exactly one capability, `caps: [.Scheduler]`, which lets its
@@ -52,7 +52,7 @@ process, or environment capabilities (`.Fs`, `.Net`, `.Process`, `.Env`): it wor
 tables in memory, and the caller reads and writes files itself. The resulting `package.blood` entry looks like this:
 
 ```blood
-deps: [Dep { name: "bts", source: .Git { url: "https://github.com/ErwinPawliczek/bts", tag: "v0.3.0" }, caps: [.Scheduler] }]
+deps: [Dep { name: "bts", source: .Git { url: "https://github.com/ErwinPawliczek/bts", tag: "v0.3.1" }, caps: [.Scheduler] }]
 ```
 
 If you edit `caps` in `package.blood` by hand, run `blood pkg lock` afterwards so `package.lock`
@@ -552,7 +552,9 @@ Reproduce the v0.3.0 20M-row apples-to-apples suite with:
 
 It writes `bench/results/raw_file_to_answer.csv`, `raw_inmem.csv`, `summary.csv`,
 `summary.md`, and `environment.json`. The numbers below are from the committed v0.3.0 run on
-Blood 0.0.23 (`#304e45c1`).
+Blood 0.0.23 (`#304e45c1`). They were not re-measured for v0.3.1; v0.3.1 only adds Blood 0.0.25
+compatibility (one new `IoKind.NotPermitted` match arm) and passes the full test suite on
+Blood 0.0.25.
 
 **Setup.** Intel Xeon Gold 6244 (2 sockets × 8 cores, HT, 2 NUMA nodes), 246 GB RAM, Linux 7.0.
 Measured on Blood 0.0.23 (`#304e45c1`), `bts` 0.3.0, DuckDB 2.0.1, Polars 2.2.0, PyArrow 27.0.0,
@@ -657,6 +659,8 @@ Standalone compiler codegen repros for the remaining 1.24×–1.51× gap (repeat
 are in `bench/repros/`.
 
 ## Testing
+
+**v0.3.1 verification gate on Blood 0.0.25 (all passing):** `blood check` (root, `cli`, and `bench/inmem/blood`), `blood lint --dead` (**0 lint findings, 0 dead**), `blood test` (**143/143 passed**, also **143/143** with `--release`), `tests/test_io.py` (**23/23 passed**), and `tests/test_ops_diff.py` (**16/16 suites, 824 differential cases, 1,835,930 cells checked** against DuckDB and Polars, passing identically at both `BLOOD_THREADS=1` and `BLOOD_THREADS=8`). `bts` 0.3.0 did not compile on Blood 0.0.24 or 0.0.25 because `std.sys.IoKind` gained a `NotPermitted` variant.
 
 **v0.3.0 verification gate (all passing):** `blood check`, `blood lint --dead` (**0 lint findings, 0 dead**), `blood test` (**143/143 passed**), `tests/test_io.py` (**23/23 passed**), and `tests/test_ops_diff.py` (**16/16 suites, 824 differential cases, 1,835,930 cells checked** against DuckDB and Polars, passing identically at both `BLOOD_THREADS=1` and `BLOOD_THREADS=8`).
 

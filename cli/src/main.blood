@@ -2,10 +2,10 @@
 /// over CSV and Parquet. Query commands load only the columns they need.
 namespace bts
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.3.1"
 
 priv const USAGE: str = """
-bts 0.3.0 - Blood time-series analytics
+bts 0.3.1 - Blood time-series analytics
 
 usage: bts COMMAND [ARGS] [OPTIONS]
 

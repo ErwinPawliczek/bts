@@ -52,6 +52,7 @@ pub fn io_error(path: str, e: std.sys.IoError) -> BtsError {
         .BrokenPipe => "broken pipe",
         .UnexpectedEof => "unexpected end of file",
         .WouldBlock => "operation would block",
+        .NotPermitted => "operation not permitted",
     }
     BtsError.Io { path: path.clone(), msg: why }
 }
